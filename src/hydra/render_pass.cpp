@@ -149,12 +149,11 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         _followPrimaryCamera = false;
       }
     }
-    if (SetMotionShutter(shutter)) {
-      _resyncBits |= kSampledBits;
-    }
-    if (ResyncRprims()) {
-      ResetConverged();
+    if (_renderParam->SetMotionShutter(shutterOpen, shutterClose)) {
       scene->mutex.unlock();
+      _resyncBits |= kSampledBits;
+      ResyncRprims();
+      ResetConverged();
       return;
     }
 
@@ -374,11 +373,6 @@ bool HdCyclesRenderPass::SetMotionBlur(Scene *scene, const HdCamera *camera) con
   return motionBlur;
 }
 
-bool HdCyclesRenderPass::SetMotionShutter(const GfVec2f &shutter)
-{
-  return _renderParam->SetMotionShutter(shutter[0], shutter[1]);
-}
-
 /* Hydra syncs the rprims right after the render pass, where a scene index notice must not reach
  * it, so the rprims _Sync finds stale are dirtied here and sync on the next pass. */
 bool HdCyclesRenderPass::ResyncRprims()
@@ -391,7 +385,7 @@ bool HdCyclesRenderPass::ResyncRprims()
     MarkRprimsDirty(index, _resyncBits);
   }
   if (_resyncMeshTopology) {
-    MarkRprimsDirty(index, HdChangeTracker::DirtyTopology, HdPrimTypeTokens->mesh);
+    MarkSubdivisionMeshesDirty(index);
   }
   _resyncBits = HdChangeTracker::Clean;
   _resyncMeshTopology = false;
@@ -433,12 +427,12 @@ void HdCyclesRenderPass::_Sync()
       const SceneLock lock(_renderParam);
       SetMotionBlur(lock.scene, camera);
     }
-    if (SetMotionShutter(MotionShutter(camera)) && _synced) {
+    const GfVec2f shutter = MotionShutter(camera);
+    if (_renderParam->SetMotionShutter(shutter[0], shutter[1]) && _synced) {
       _resyncBits |= kSampledBits;
     }
   }
 
-  /* Only meshes subdivide. */
   if (_renderParam->subdivisionVersion != _lastSubdivisionVersion) {
     _lastSubdivisionVersion = _renderParam->subdivisionVersion;
     if (_synced) {

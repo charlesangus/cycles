@@ -42,8 +42,6 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   /* Turns the integrator's motion blur on or off for rendering through the camera, and returns
    * whether it is on. */
   bool SetMotionBlur(CCL_NS::Scene *scene, const PXR_NS::HdCamera *camera) const;
-  /* Takes the interval rprims sample motion over, and returns whether it changed. */
-  bool SetMotionShutter(const PXR_NS::GfVec2f &shutter);
   /* Dirties the rprims _Sync or _Execute found stale, and returns whether there were any. */
   bool ResyncRprims();
 

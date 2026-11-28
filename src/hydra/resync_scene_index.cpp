@@ -5,9 +5,13 @@
 #include "hydra/resync_scene_index.h"
 
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/dirtyBitsTranslator.h>
 #include <pxr/imaging/hd/filteringSceneIndex.h>
+#include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
+#include <pxr/imaging/hd/tokens.h>
+#include <pxr/imaging/pxOsd/tokens.h>
 
 #include <vector>
 
@@ -84,6 +88,28 @@ ResyncSceneIndex *FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &sceneIndex)
   return nullptr;
 }
 
+ResyncSceneIndex *FindResyncSceneIndex(HdRenderIndex *index)
+{
+  const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
+  if (!terminal) {
+    return nullptr;
+  }
+  ResyncSceneIndex *const resync = FindResyncSceneIndex(terminal);
+  TF_VERIFY(resync, "No Cycles resync scene index feeds the render index");
+  return resync;
+}
+
+/* Matches the mesh sync, which takes a mesh with no scheme as having none. */
+bool HasSubdivisionScheme(const HdSceneIndexPrim &prim)
+{
+  if (prim.primType != HdPrimTypeTokens->mesh) {
+    return false;
+  }
+  const HdTokenDataSourceHandle ds =
+      HdMeshSchema::GetFromParent(prim.dataSource).GetSubdivisionScheme();
+  return ds && ds->GetTypedValue(0.0f) != PxOsdOpenSubdivTokens->none;
+}
+
 }  // namespace
 
 HdSceneIndexBaseRefPtr NewResyncSceneIndex(const HdSceneIndexBaseRefPtr &inputSceneIndex)
@@ -91,28 +117,41 @@ HdSceneIndexBaseRefPtr NewResyncSceneIndex(const HdSceneIndexBaseRefPtr &inputSc
   return ResyncSceneIndex::New(inputSceneIndex);
 }
 
-void MarkRprimsDirty(HdRenderIndex *index, const HdDirtyBits bits, const TfToken &primType)
+/* The bits translate to locators that, for the shutter's, depend on no prim type, and the notice
+ * translates them back by the type the render index has for each rprim. */
+void MarkRprimsDirty(HdRenderIndex *index, const HdDirtyBits bits)
 {
-  const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
-  if (!terminal) {
+  ResyncSceneIndex *const resync = FindResyncSceneIndex(index);
+  if (!resync) {
     return;
   }
-  ResyncSceneIndex *const resync = FindResyncSceneIndex(terminal);
-  if (!TF_VERIFY(resync, "No Cycles resync scene index feeds the render index")) {
+  HdDataSourceLocatorSet locators;
+  HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(TfToken(), bits, &locators);
+  if (locators.IsEmpty()) {
     return;
   }
-
-  /* The bits mean what they do to the change tracker: the locators they translate to depend on
-   * the prim type, and translate back to them as the notice reaches the render index. */
   HdSceneIndexObserver::DirtiedPrimEntries entries;
   for (const SdfPath &id : index->GetRprimIds()) {
-    const TfToken type = terminal->GetPrim(id).primType;
-    if (type.IsEmpty() || (!primType.IsEmpty() && type != primType)) {
-      continue;
-    }
-    HdDataSourceLocatorSet locators;
-    HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(type, bits, &locators);
-    if (!locators.IsEmpty()) {
+    entries.emplace_back(id, locators);
+  }
+  if (!entries.empty()) {
+    resync->DirtyPrims(entries);
+  }
+}
+
+void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
+{
+  ResyncSceneIndex *const resync = FindResyncSceneIndex(index);
+  if (!resync) {
+    return;
+  }
+  HdDataSourceLocatorSet locators;
+  HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(
+      HdPrimTypeTokens->mesh, HdChangeTracker::DirtyTopology, &locators);
+  const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
+  HdSceneIndexObserver::DirtiedPrimEntries entries;
+  for (const SdfPath &id : index->GetRprimIds()) {
+    if (HasSubdivisionScheme(terminal->GetPrim(id))) {
       entries.emplace_back(id, locators);
     }
   }

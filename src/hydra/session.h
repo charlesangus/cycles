@@ -150,7 +150,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::atomic<uint64_t> resetsConverged{0};
 
   /* Set outside Hydra's sync, read by the meshes during it. subdivisionVersion counts the
-   * changes that need every mesh's topology synced again. */
+   * changes that need every subdivided mesh's topology synced again. */
   HdCyclesSubdivisionSettings subdivision;
   unsigned int subdivisionVersion = 0;
 
