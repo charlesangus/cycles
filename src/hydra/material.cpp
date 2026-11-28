@@ -70,6 +70,9 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     (bias)
     (opacity)
     (opacityThreshold)
+    (opacityMode)
+    (presence)
+    (ior)
     (periodic)
 );
 // clang-format on
@@ -228,7 +231,8 @@ class UsdToCycles {
       {TfToken("useSpecularWorkflow"),
        TfToken("specularColor"),
        TfToken("occlusion"),
-       TfToken("displacement")}};
+       TfToken("displacement"),
+       CyclesMaterialTokens->opacityMode}};
   const UsdToCyclesTexture UsdUVTexture = {
       "image_texture",
       {
@@ -365,6 +369,24 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
     rebuild |= nodeDesc.opacityThreshold != threshold;
     nodeDesc.opacityThreshold = threshold;
+
+    bool presence = false;
+    if (auto modeDs = params.Get(CyclesMaterialTokens->opacityMode).GetValue()) {
+      const VtValue v = modeDs->GetValue(0.0f);
+      presence = v.IsHolding<TfToken>() &&
+                 v.UncheckedGet<TfToken>() == CyclesMaterialTokens->presence;
+    }
+    float ior = 1.5f;
+    if (auto iorDs = params.Get(CyclesMaterialTokens->ior).GetValue()) {
+      VtValue v = VtValue::Cast<float>(iorDs->GetValue(0.0f));
+      if (v.IsHolding<float>()) {
+        ior = v.UncheckedGet<float>();
+      }
+    }
+    /* An ior of 1 bends nothing, and Cycles' transmission would still darken the shadow behind. */
+    const bool refracts = threshold <= 0.0f && !presence && fabsf(ior - 1.0f) >= 1e-4f;
+    rebuild |= nodeDesc.opacityRefracts != refracts;
+    nodeDesc.opacityRefracts = refracts;
   }
 
   for (const TfToken &paramName : params.GetNames()) {
@@ -374,8 +396,19 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     }
     VtValue value = valueDs->GetValue(0.0f);
 
-    if (isSurface && paramName == CyclesMaterialTokens->opacityThreshold) {
+    if (isSurface && (paramName == CyclesMaterialTokens->opacityThreshold ||
+                      paramName == CyclesMaterialTokens->opacityMode))
+    {
       continue;
+    }
+
+    const bool opacityToTransmission = isSurface && nodeDesc.opacityRefracts &&
+                                       paramName == CyclesMaterialTokens->opacity;
+    if (opacityToTransmission) {
+      value = VtValue::Cast<float>(value);
+      if (value.IsHolding<float>()) {
+        value = VtValue(1.0f - saturatef(value.UncheckedGet<float>()));
+      }
     }
 
     /* A cutout is fully opaque where opacity reaches the threshold, and absent elsewhere. */
@@ -405,7 +438,9 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
 
     /* See if the parameter name is in USDPreviewSurface terms, and needs to be converted .*/
     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
-    const std::string inputName = inputMapping ?
+    const std::string inputName = opacityToTransmission ?
+                                      "transmission_weight" :
+                                  inputMapping ?
                                       inputMapping->parameterName(paramName, nullptr, &value) :
                                       paramName.GetString();
 
@@ -468,7 +503,11 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
     }
 
     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
-    const std::string inputName = inputMapping ?
+    const bool opacityToTransmission = nodeDesc.opacityRefracts &&
+                                       dstSocketName == CyclesMaterialTokens->opacity;
+    const std::string inputName = opacityToTransmission ?
+                                      "transmission_weight" :
+                                  inputMapping ?
                                       inputMapping->parameterName(dstSocketName, nullptr) :
                                       dstSocketName.GetString();
 
@@ -580,6 +619,15 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
       cutout->set_value2(std::nextafter(nodeDesc.opacityThreshold, 0.0f));
       shaderGraph->connect(source, cutout->input("Value1"));
       source = cutout->output("Value");
+    }
+
+    if (opacityToTransmission) {
+      MathNode *transmission = shaderGraph->create_node<MathNode>();
+      transmission->set_math_type(NODE_MATH_SUBTRACT);
+      transmission->set_value1(1.0f);
+      transmission->set_use_clamp(true);
+      shaderGraph->connect(source, transmission->input("Value2"));
+      source = transmission->output("Value");
     }
 
     shaderGraph->connect(source, input);

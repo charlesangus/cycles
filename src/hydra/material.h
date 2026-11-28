@@ -57,6 +57,9 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
     float bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     /* UsdPreviewSurface turns opacity into a cutout when this is above zero. */
     float opacityThreshold = 0.0f;
+    /* UsdPreviewSurface's opacity is transmission through a dielectric of its ior rather than
+     * alpha: opacityMode transparent, no threshold, and an ior that bends light. */
+    bool opacityRefracts = false;
   };
 
   void Initialize(PXR_NS::HdRenderParam *renderParam);
