@@ -288,6 +288,56 @@ HdMaterialNetworkSchema MaterialNetwork(const HdContainerDataSourceHandle &primD
   return network;
 }
 
+void ShareInput(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
+{
+  if (from->link) {
+    graph->connect(from->link, to);
+  }
+}
+
+void MoveLink(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
+{
+  if (from->link) {
+    graph->connect(from->link, to);
+    graph->disconnect(from);
+  }
+}
+
+/* The Principled BSDF tints its transmission by its base colour, which UsdPreviewSurface keeps for
+ * the diffuse lobe alone: through a black glass nothing would be seen. So the surface becomes its
+ * opaque layer, mixed by its transmission weight with clear glass of the same ior, roughness and
+ * normal, plus its emission, which opacity does not scale. */
+ShaderOutput *RefractingPreviewSurface(ShaderGraph *graph, PrincipledBsdfNode *surface)
+{
+  GlassBsdfNode *glass = graph->create_node<GlassBsdfNode>();
+  glass->set_color(one_float3());
+  glass->set_distribution(surface->get_distribution());
+  glass->set_roughness(surface->get_roughness());
+  glass->set_IOR(surface->get_ior());
+  ShareInput(graph, surface->input("Roughness"), glass->input("Roughness"));
+  ShareInput(graph, surface->input("IOR"), glass->input("IOR"));
+  ShareInput(graph, surface->input("Normal"), glass->input("Normal"));
+
+  MixClosureNode *mix = graph->create_node<MixClosureNode>();
+  mix->set_fac(surface->get_transmission_weight());
+  MoveLink(graph, surface->input("Transmission Weight"), mix->input("Fac"));
+  surface->set_transmission_weight(0.0f);
+  graph->connect(surface->output("BSDF"), mix->input("Closure1"));
+  graph->connect(glass->output("BSDF"), mix->input("Closure2"));
+
+  EmissionNode *emission = graph->create_node<EmissionNode>();
+  emission->set_color(surface->get_emission_color());
+  emission->set_strength(surface->get_emission_strength());
+  MoveLink(graph, surface->input("Emission Color"), emission->input("Color"));
+  MoveLink(graph, surface->input("Emission Strength"), emission->input("Strength"));
+  surface->set_emission_strength(0.0f);
+
+  AddClosureNode *add = graph->create_node<AddClosureNode>();
+  graph->connect(mix->output("Closure"), add->input("Closure1"));
+  graph->connect(emission->output("Emission"), add->input("Closure2"));
+  return add->output("Closure");
+}
+
 }  // namespace
 
 HdCyclesMaterial::HdCyclesMaterial(const SdfPath &sprimId) : HdMaterial(sprimId) {}
@@ -804,12 +854,18 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
       continue;
     }
 
-    ShaderOutput *const output = outputName ? node->output(outputName) : nullptr;
+    ShaderOutput *output = outputName ? node->output(outputName) : nullptr;
     if (!output) {
       TF_RUNTIME_ERROR("Could not find terminal output '%s.%s'",
                        upstreamNodePath.GetText(),
                        outputName ? outputName : "<null>");
       continue;
+    }
+
+    if (nodeIt->second.opacityRefracts && input == graph->output()->input("Surface") &&
+        node->type->name == "principled_bsdf")
+    {
+      output = RefractingPreviewSurface(graph.get(), static_cast<PrincipledBsdfNode *>(node));
     }
 
     graph->connect(output, input);
