@@ -11,6 +11,11 @@
 
 #include <pxr/imaging/hd/dataSource.h>
 #include <pxr/imaging/hd/light.h>
+#include <pxr/imaging/hd/sceneIndex.h>
+
+PXR_NAMESPACE_OPEN_SCOPE
+class HdRenderIndex;
+PXR_NAMESPACE_CLOSE_SCOPE
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -27,8 +32,15 @@ class HdCyclesLight final : public PXR_NS::HdLight {
 
   void Finalize(PXR_NS::HdRenderParam *renderParam) override;
 
+  /* Applies the session's light levels from the light's prim as it is now. */
+  void SyncLevels(PXR_NS::HdRenderIndex *renderIndex, PXR_NS::HdRenderParam *renderParam);
+
  private:
   void Initialize(PXR_NS::HdRenderParam *renderParam);
+
+  void SyncPrim(const PXR_NS::HdSceneIndexPrim &prim,
+                PXR_NS::HdRenderParam *renderParam,
+                PXR_NS::HdDirtyBits dirtyBits);
 
   void PopulateShaderGraph(const PXR_NS::HdContainerDataSourceHandle &lightContainer);
 

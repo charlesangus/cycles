@@ -6,6 +6,7 @@
 #include "hydra/render_pass.h"
 #include "hydra/camera.h"
 #include "hydra/geometry.h"
+#include "hydra/light.h"
 #include "hydra/material.h"
 #include "hydra/mesh.h"
 #include "hydra/output_driver.h"
@@ -244,8 +245,9 @@ void HdCyclesRenderPass::_Sync()
 
   if (_renderParam->lightLevelsVersion != _lastLightLevelsVersion) {
     _lastLightLevelsVersion = _renderParam->lightLevelsVersion;
-    // Hydra syncs sprims before render passes, so the lights take the new levels on the next
-    // sync. Natron makes a new engine when a setting changes, which applies it before any sync.
+    // Hydra syncs sprims before render passes, so dirtying the lights here would reach them only
+    // on the next sync, and the change tracker's per-prim dirtying needs scene delegate emulation.
+    // The lights take the new levels from their prims now, before this frame renders.
     for (const TfToken &type : {HdPrimTypeTokens->diskLight,
                                 HdPrimTypeTokens->distantLight,
                                 HdPrimTypeTokens->domeLight,
@@ -253,7 +255,9 @@ void HdCyclesRenderPass::_Sync()
                                 HdPrimTypeTokens->sphereLight})
     {
       for (const SdfPath &id : index->GetSprimSubtree(type, SdfPath::AbsoluteRootPath())) {
-        tracker.MarkSprimDirty(id, HdLight::DirtyParams);
+        if (auto *const light = dynamic_cast<HdCyclesLight *>(index->GetSprim(type, id))) {
+          light->SyncLevels(index, _renderParam);
+        }
       }
     }
   }

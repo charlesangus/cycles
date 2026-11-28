@@ -18,6 +18,7 @@
 
 #include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
+#include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
@@ -55,16 +56,33 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     return;
   }
 
+  SyncPrim(GetPrim(sceneDelegate, GetId()), renderParam, *dirtyBits);
+
+  *dirtyBits = DirtyBits::Clean;
+}
+
+void HdCyclesLight::SyncLevels(HdRenderIndex *renderIndex, HdRenderParam *renderParam)
+{
+  const HdSceneIndexBaseRefPtr sceneIndex = renderIndex->GetTerminalSceneIndex();
+  if (!sceneIndex) {
+    return;
+  }
+
+  SyncPrim(sceneIndex->GetPrim(GetId()), renderParam, DirtyBits::DirtyParams);
+}
+
+void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
+                             HdRenderParam *renderParam,
+                             const HdDirtyBits dirtyBits)
+{
   Initialize(renderParam);
 
   const SceneLock lock(renderParam);
 
-  const SdfPath &id = GetId();
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
   const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
 
-  if (*dirtyBits & DirtyBits::DirtyTransform) {
+  if (dirtyBits & DirtyBits::DirtyTransform) {
     const float metersPerUnit =
         static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
 
@@ -77,7 +95,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     _object->set_tfm(tfm);
   }
 
-  if (*dirtyBits & DirtyBits::DirtyParams) {
+  if (dirtyBits & DirtyBits::DirtyParams) {
     float3 strength = make_float3(1.0f, 1.0f, 1.0f);
 
     {
@@ -228,8 +246,6 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
   if (_light->is_modified()) {
     _light->tag_update(lock.scene);
   }
-
-  *dirtyBits = DirtyBits::Clean;
 }
 
 void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &lightContainer)
