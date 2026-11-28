@@ -9,6 +9,7 @@
 
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/imaging/hd/camera.h>
+#include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/renderPass.h>
 #include <pxr/usd/sdf/path.h>
 
@@ -41,8 +42,10 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   /* Turns the integrator's motion blur on or off for rendering through the camera, and returns
    * whether it is on. */
   bool SetMotionBlur(CCL_NS::Scene *scene, const PXR_NS::HdCamera *camera) const;
-  /* Marks the sampled rprim data dirty when the interval changed, and returns whether it did. */
+  /* Takes the interval rprims sample motion over, and returns whether it changed. */
   bool SetMotionShutter(const PXR_NS::GfVec2f &shutter);
+  /* Dirties the rprims _Sync or _Execute found stale, and returns whether there were any. */
+  bool ResyncRprims();
 
   using PixelSizes = std::array<float, 9>;
   void UpdatePixelDicing(CCL_NS::Scene *scene, CCL_NS::Camera *dicingCamera);
@@ -53,6 +56,14 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   HdCyclesSession *_renderParam;
   unsigned int _lastSettingsVersion = 0;
   unsigned int _lastSubdivisionVersion = 0;
+  /* A volume reads its velocity only with motion blur on, hence its fields too. */
+  static constexpr PXR_NS::HdDirtyBits kSampledBits = PXR_NS::HdChangeTracker::DirtyTransform |
+                                                      PXR_NS::HdChangeTracker::DirtyPoints |
+                                                      PXR_NS::HdChangeTracker::DirtyVolumeField;
+  /* Whether a _Sync has run, so that rprims may have synced under the previous settings. */
+  bool _synced = false;
+  PXR_NS::HdDirtyBits _resyncBits = PXR_NS::HdChangeTracker::Clean;
+  bool _resyncMeshTopology = false;
   PXR_NS::SdfPath _warnedDicingCamera;
   PXR_NS::SdfPath _primaryCamera;
   PXR_NS::SdfPath _renderCamera;

@@ -8,6 +8,7 @@
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"
+#include "hydra/resync_scene_index.h"
 #include "hydra/session.h"
 
 #ifdef WITH_HYDRA_DISPLAY_DRIVER
@@ -26,6 +27,7 @@
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
+#include <pxr/imaging/hd/tokens.h>
 
 #include <cmath>
 #include <cstring>
@@ -89,6 +91,12 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     return;  // Something went wrong and cannot continue without recreating the session
   }
 
+  /* Rendering the rprims _Sync found stale would converge on them. */
+  if (ResyncRprims()) {
+    ResetConverged();
+    return;
+  }
+
   if (scene->mutex.try_lock()) {
     auto *const renderDelegate = static_cast<HdCyclesDelegate *>(
         GetRenderIndex()->GetRenderDelegate());
@@ -142,6 +150,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       }
     }
     if (SetMotionShutter(shutter)) {
+      _resyncBits |= kSampledBits;
+    }
+    if (ResyncRprims()) {
       ResetConverged();
       scene->mutex.unlock();
       return;
@@ -363,20 +374,33 @@ bool HdCyclesRenderPass::SetMotionBlur(Scene *scene, const HdCamera *camera) con
   return motionBlur;
 }
 
-/* A volume reads its velocity only with motion blur on, hence its fields too. */
 bool HdCyclesRenderPass::SetMotionShutter(const GfVec2f &shutter)
 {
-  if (!_renderParam->SetMotionShutter(shutter[0], shutter[1])) {
+  return _renderParam->SetMotionShutter(shutter[0], shutter[1]);
+}
+
+/* Hydra syncs the rprims right after the render pass, where a scene index notice must not reach
+ * it, so the rprims _Sync finds stale are dirtied here and sync on the next pass. */
+bool HdCyclesRenderPass::ResyncRprims()
+{
+  if (_resyncBits == HdChangeTracker::Clean && !_resyncMeshTopology) {
     return false;
   }
-  GetRenderIndex()->GetChangeTracker().MarkAllRprimsDirty(HdChangeTracker::DirtyTransform |
-                                                          HdChangeTracker::DirtyPoints |
-                                                          HdChangeTracker::DirtyVolumeField);
+  HdRenderIndex *const index = GetRenderIndex();
+  if (_resyncBits != HdChangeTracker::Clean) {
+    MarkRprimsDirty(index, _resyncBits);
+  }
+  if (_resyncMeshTopology) {
+    MarkRprimsDirty(index, HdChangeTracker::DirtyTopology, HdPrimTypeTokens->mesh);
+  }
+  _resyncBits = HdChangeTracker::Clean;
+  _resyncMeshTopology = false;
   return true;
 }
 
-// Hydra syncs render passes after sprims and before rprims, so rprims marked dirty here sync
-// this frame
+/* Hydra syncs render passes after sprims and before rprims, so rprims syncing for the first time
+ * sample over the shutter and dice under the settings taken here. Those that synced before are
+ * left to _Execute to resync. */
 void HdCyclesRenderPass::_Sync()
 {
   HdRenderIndex *const index = GetRenderIndex();
@@ -409,17 +433,19 @@ void HdCyclesRenderPass::_Sync()
       const SceneLock lock(_renderParam);
       SetMotionBlur(lock.scene, camera);
     }
-    SetMotionShutter(MotionShutter(camera));
+    if (SetMotionShutter(MotionShutter(camera)) && _synced) {
+      _resyncBits |= kSampledBits;
+    }
   }
 
-  if (_renderParam->subdivisionVersion == _lastSubdivisionVersion) {
-    return;
+  /* Only meshes subdivide. */
+  if (_renderParam->subdivisionVersion != _lastSubdivisionVersion) {
+    _lastSubdivisionVersion = _renderParam->subdivisionVersion;
+    if (_synced) {
+      _resyncMeshTopology = true;
+    }
   }
-  _lastSubdivisionVersion = _renderParam->subdivisionVersion;
-
-  /* Hydra rejects marking one rprim dirty while it syncs from a scene index, but not marking them
-   * all. Only meshes subdivide, so the others merely sync their topology again. */
-  index->GetChangeTracker().MarkAllRprimsDirty(HdChangeTracker::DirtyTopology);
+  _synced = true;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
