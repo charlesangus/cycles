@@ -122,11 +122,13 @@ class UsdToCyclesMapping {
 
       if (name == CyclesMaterialTokens->result) {
         switch (inputConnection->socket_type.type) {
+          /* The attribute node's alpha is 1 for any attribute without a fourth component, so a
+           * scalar primvar reaches a float input only through its factor. */
           case SocketType::BOOLEAN:
           case SocketType::FLOAT:
           case SocketType::INT:
           case SocketType::UINT:
-            return "alpha";
+            return "fac";
           case SocketType::COLOR:
           case SocketType::VECTOR:
           case SocketType::POINT:
