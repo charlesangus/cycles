@@ -231,8 +231,7 @@ class UsdToCycles {
       {TfToken("useSpecularWorkflow"),
        TfToken("specularColor"),
        TfToken("occlusion"),
-       TfToken("displacement"),
-       CyclesMaterialTokens->opacityMode}};
+       TfToken("displacement")}};
   const UsdToCyclesTexture UsdUVTexture = {
       "image_texture",
       {
@@ -288,6 +287,11 @@ HdMaterialNetworkSchema MaterialNetwork(const HdContainerDataSourceHandle &primD
   return network;
 }
 
+bool IsConnected(HdMaterialNodeSchema nodeSchema, const TfToken &input)
+{
+  return nodeSchema.GetInputConnections().Get(input).GetNumElements() > 0;
+}
+
 void ShareInput(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
 {
   if (from->link) {
@@ -306,7 +310,9 @@ void MoveLink(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
 /* The Principled BSDF tints its transmission by its base colour, which UsdPreviewSurface keeps for
  * the diffuse lobe alone: through a black glass nothing would be seen. So the surface becomes its
  * opaque layer, mixed by its transmission weight with clear glass of the same ior, roughness and
- * normal, plus its emission, which opacity does not scale. */
+ * normal, plus its emission, which opacity does not scale. Metallic and coat live only in the
+ * opaque layer, so below opacity 1 they fade with it, where the Principled BSDF alone would keep
+ * them over its transmission. */
 ShaderOutput *RefractingPreviewSurface(ShaderGraph *graph, PrincipledBsdfNode *surface)
 {
   GlassBsdfNode *glass = graph->create_node<GlassBsdfNode>();
@@ -402,7 +408,8 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
 bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
                                         HdMaterialNodeParameterContainerSchema params,
-                                        const SdfPath &nodePath)
+                                        const SdfPath &nodePath,
+                                        const bool opacityConnected)
 {
   bool rebuild = false;
   const bool isTexture = nodeDesc.mapping && nodeDesc.mapping->nodeType() == "image_texture";
@@ -433,10 +440,21 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
         ior = v.UncheckedGet<float>();
       }
     }
+    float opacity = 1.0f;
+    if (auto opacityDs = params.Get(CyclesMaterialTokens->opacity).GetValue()) {
+      VtValue v = VtValue::Cast<float>(opacityDs->GetValue(0.0f));
+      if (v.IsHolding<float>()) {
+        opacity = v.UncheckedGet<float>();
+      }
+    }
     /* An ior of 1 bends nothing, and Cycles' transmission would still darken the shadow behind. */
-    const bool refracts = threshold <= 0.0f && !presence && fabsf(ior - 1.0f) >= 1e-4f;
+    const bool refracts = threshold <= 0.0f && !presence && fabsf(ior - 1.0f) >= 1e-4f &&
+                          (opacityConnected || opacity < 1.0f);
     rebuild |= nodeDesc.opacityRefracts != refracts;
     nodeDesc.opacityRefracts = refracts;
+    /* The glass, mix and emission nodes that carry these parameters are rebuilt with the graph,
+     * not kept, so an in-place update would miss them. */
+    rebuild |= refracts;
   }
 
   for (const TfToken &paramName : params.GetNames()) {
@@ -533,7 +551,11 @@ bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
       continue;
     }
 
-    rebuild |= UpdateParameters(nodeIt->second, nodes.Get(nodeName).GetParameters(), nodePath);
+    HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
+    rebuild |= UpdateParameters(nodeIt->second,
+                                nodeSchema.GetParameters(),
+                                nodePath,
+                                IsConnected(nodeSchema, CyclesMaterialTokens->opacity));
   }
 
   return rebuild;
@@ -773,7 +795,10 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
       }
     }
 
-    UpdateParameters(_nodes.at(nodePath), nodeSchema.GetParameters(), nodePath);
+    UpdateParameters(_nodes.at(nodePath),
+                     nodeSchema.GetParameters(),
+                     nodePath,
+                     IsConnected(nodeSchema, CyclesMaterialTokens->opacity));
   }
 
   /* Now that all nodes have been constructed, iterate the network again and build up any

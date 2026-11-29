@@ -58,7 +58,8 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
     /* UsdPreviewSurface turns opacity into a cutout when this is above zero. */
     float opacityThreshold = 0.0f;
     /* UsdPreviewSurface's opacity is transmission through a dielectric of its ior rather than
-     * alpha: opacityMode transparent, no threshold, and an ior that bends light. */
+     * alpha: opacityMode transparent, no threshold, an ior that bends light, and an opacity
+     * below one or connected. */
     bool opacityRefracts = false;
   };
 
@@ -67,7 +68,8 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   /* Returns true when a change needs the shader graph rebuilt rather than a socket update. */
   bool UpdateParameters(NodeDesc &nodeDesc,
                         PXR_NS::HdMaterialNodeParameterContainerSchema params,
-                        const PXR_NS::SdfPath &nodePath);
+                        const PXR_NS::SdfPath &nodePath,
+                        bool opacityConnected);
 
   bool UpdateParameters(PXR_NS::HdMaterialNetworkSchema network);
 
