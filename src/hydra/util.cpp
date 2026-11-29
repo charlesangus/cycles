@@ -117,6 +117,21 @@ void ApplyPrimvars(AttributeSet &attributes,
                    AttributeElement elem,
                    AttributeStandard std)
 {
+  /* A constant primvar authored as a scalar arrives unwrapped, and its array size of 0 would
+   * leave the attribute unwritten. */
+  if (value.IsHolding<float>()) {
+    value = VtValue(VtFloatArray(1, value.UncheckedGet<float>()));
+  }
+  else if (value.IsHolding<GfVec2f>()) {
+    value = VtValue(VtVec2fArray(1, value.UncheckedGet<GfVec2f>()));
+  }
+  else if (value.IsHolding<GfVec3f>()) {
+    value = VtValue(VtVec3fArray(1, value.UncheckedGet<GfVec3f>()));
+  }
+  else if (value.IsHolding<GfVec4f>()) {
+    value = VtValue(VtVec4fArray(1, value.UncheckedGet<GfVec4f>()));
+  }
+
   const void *data = HdGetValueData(value);
   size_t size = value.GetArraySize();
 
