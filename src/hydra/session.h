@@ -6,6 +6,8 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "kernel/types.h"
+#include "util/param.h"
 #include "util/thread.h"
 
 #include <pxr/imaging/hd/renderDelegate.h>
@@ -14,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -41,6 +44,22 @@ struct HdCyclesSubdivisionSettings {
   bool operator==(const HdCyclesSubdivisionSettings &other) const = default;
 };
 
+/* The Cycles pass an AOV name renders: a standard Hydra AOV, a `cycles:<pass>` pass, a
+ * `cycles:lightgroup:<name>` light group, or a `primvars:<name>` primvar written by every
+ * material. type is PASS_NONE for a name the delegate does not render. */
+struct HdCyclesAovPass {
+  CCL_NS::PassType type = CCL_NS::PASS_NONE;
+  CCL_NS::ustring lightgroup;
+  CCL_NS::ustring primvar;
+  int channels = 0;
+};
+
+HdCyclesAovPass HdCyclesPassForAov(const PXR_NS::TfToken &aovName);
+
+/* Every standard and `cycles:<pass>` AOV name the delegate renders, in checklist order. Light
+ * groups and primvars are named by the scene, so they are not listed. */
+const PXR_NS::TfTokenVector &HdCyclesAovNames();
+
 class HdCyclesSession final : public PXR_NS::HdRenderParam {
  public:
   HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes);
@@ -52,6 +71,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   /* An explicit background transparency, which wins over the default UpdateScene() picks from
    * the lights; nullopt goes back to that default. The caller holds the scene lock. */
   void SetBackgroundTransparent(std::optional<bool> transparent);
+
+  /* An explicit background light group, which wins over the dome light's group UpdateScene()
+   * picks; nullopt goes back to that group. The caller holds the scene lock. */
+  void SetBackgroundLightgroup(std::optional<CCL_NS::ustring> lightgroup);
 
   double GetStageMetersPerUnit() const
   {
@@ -136,7 +159,19 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _displayAovBinding;
   }
 
-  void SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
+  /* Returns whether the primvars geometry exports changed, which needs every material and
+   * geometry synced again: Hydra syncs them only when the scene changes. */
+  bool SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
+
+  /* The primvars the requested AOVs read. The caller holds the scene lock. */
+  const std::vector<CCL_NS::ustring> &GetPrimvarAovs() const
+  {
+    return _primvarAovs;
+  }
+
+  /* Whether geometry exports a primvar for the requested AOVs, though no shader reads it: a
+   * primvar AOV's, or the texture coordinates of a uv pass. The caller holds the scene lock. */
+  bool AovsNeedPrimvar(CCL_NS::ustring name, CCL_NS::AttributeStandard std) const;
 
   void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
 
@@ -153,6 +188,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    * changes that need every subdivided mesh's topology synced again. */
   HdCyclesSubdivisionSettings subdivision;
   unsigned int subdivisionVersion = 0;
+  /* Scales the lights to the radiance UsdLux gives them, which Cycles' own units overshoot.
+   * lightLevelsVersion counts the changes that need every light's parameters synced again. */
+  bool matchLightLevels = true;
+  unsigned int lightLevelsVersion = 0;
 
  private:
   const bool _ownCyclesSession;
@@ -160,7 +199,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   mutable CCL_NS::thread_mutex _aovMutex;
   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
   PXR_NS::HdRenderPassAovBinding _displayAovBinding;
+  std::vector<CCL_NS::ustring> _primvarAovs;
+  bool _uvPass = false;
   std::optional<bool> _backgroundTransparent;
+  std::optional<CCL_NS::ustring> _backgroundLightgroup;
   bool _defaultBackgroundTransparent = false;
   std::optional<bool> _motionBlur;
   float _motionShutterOpen = 0.0f;

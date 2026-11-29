@@ -30,6 +30,10 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
  private:
   void ResetConverged();
 
+  /* Rebuilds every material's AOV outputs and exports every geometry's primvars again, which
+   * Hydra syncs only when the scene changes, not when the requested AOVs do. */
+  void SyncAovOutputs(CCL_NS::Scene *scene);
+
   void _Execute(const PXR_NS::HdRenderPassStateSharedPtr &renderPassState,
                 const PXR_NS::TfTokenVector &renderTags) override;
 
@@ -62,6 +66,7 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   bool _synced = false;
   PXR_NS::HdDirtyBits _resyncBits = PXR_NS::HdChangeTracker::Clean;
   bool _resyncMeshTopology = false;
+  unsigned int _lastLightLevelsVersion = 0;
   PXR_NS::SdfPath _warnedDicingCamera;
   PXR_NS::SdfPath _primaryCamera;
   PXR_NS::SdfPath _renderCamera;

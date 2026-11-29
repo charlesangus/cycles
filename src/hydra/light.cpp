@@ -17,6 +17,8 @@
 #include "util/transform.h"
 
 #include <pxr/imaging/hd/lightSchema.h>
+#include <pxr/imaging/hd/primvarsSchema.h>
+#include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
@@ -54,16 +56,33 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     return;
   }
 
+  SyncPrim(GetPrim(sceneDelegate, GetId()), renderParam, *dirtyBits);
+
+  *dirtyBits = DirtyBits::Clean;
+}
+
+void HdCyclesLight::SyncLevels(HdRenderIndex *renderIndex, HdRenderParam *renderParam)
+{
+  const HdSceneIndexBaseRefPtr sceneIndex = renderIndex->GetTerminalSceneIndex();
+  if (!sceneIndex) {
+    return;
+  }
+
+  SyncPrim(sceneIndex->GetPrim(GetId()), renderParam, DirtyBits::DirtyParams);
+}
+
+void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
+                             HdRenderParam *renderParam,
+                             const HdDirtyBits dirtyBits)
+{
   Initialize(renderParam);
 
   const SceneLock lock(renderParam);
 
-  const SdfPath &id = GetId();
-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
   const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
 
-  if (*dirtyBits & DirtyBits::DirtyTransform) {
+  if (dirtyBits & DirtyBits::DirtyTransform) {
     const float metersPerUnit =
         static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
 
@@ -76,7 +95,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     _object->set_tfm(tfm);
   }
 
-  if (*dirtyBits & DirtyBits::DirtyParams) {
+  if (dirtyBits & DirtyBits::DirtyParams) {
     float3 strength = make_float3(1.0f, 1.0f, 1.0f);
 
     {
@@ -88,9 +107,19 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
     strength *= exp2(GetTypedValue<float>(lightDs, HdLightTokens->exposure, 0.0f));
     strength *= GetTypedValue<float>(lightDs, HdLightTokens->intensity, 1.0f);
 
+    const bool matchLightLevels = static_cast<HdCyclesSession *>(renderParam)->matchLightLevels;
     if (_lightType == HdPrimTypeTokens->distantLight) {
-      /* Unclear why, but approximately matches Karma. */
-      strength *= 4.0f;
+      /* Cycles' sun already gives the UsdLux irradiance, so the 4x makes it 4 times brighter. */
+      if (!matchLightLevels) {
+        strength *= 4.0f;
+      }
+    }
+    else if (_lightType == HdPrimTypeTokens->domeLight) {
+      /* The background takes radiance as it is, so the conversion to radiant flux the other
+       * lights need makes the dome pi too bright. */
+      if (!matchLightLevels) {
+        strength *= M_PI_F;
+      }
     }
     else {
       /* Convert from intensity to radiant flux. */
@@ -169,8 +198,41 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
       strength = zero_float3();
     }
 
-    _light->set_strength(strength);
+    if (_lightType == HdPrimTypeTokens->domeLight) {
+      /* Camera and BSDF rays evaluate only the background shader, while light sampling multiplies
+       * it by the light strength, so the strength goes in the shader alone. */
+      _domeStrength = strength;
+      _light->set_strength(visible ? one_float3() : zero_float3());
+    }
+    else {
+      _light->set_strength(strength);
+    }
     _light->set_is_enabled(visible);
+
+    /* A light input, `inputs:cycles:lightgroup`, wins over the primvar geometry reads. The USD
+     * light data source looks unrecognised names up as attribute names, so the input is asked
+     * for by its full name; the bare name covers delegates that strip the `inputs:` prefix. */
+    static const TfToken lightgroupToken("cycles:lightgroup", TfToken::Immortal);
+    static const TfToken lightgroupInputToken("inputs:cycles:lightgroup", TfToken::Immortal);
+    std::string lightgroup;
+    for (const TfToken &name : {lightgroupInputToken, lightgroupToken}) {
+      if (auto ds = HdSampledDataSource::Cast(lightDs ? lightDs->Get(name) : nullptr)) {
+        lightgroup = LightgroupName(ds->GetValue(0.0f));
+      }
+      if (!lightgroup.empty()) {
+        break;
+      }
+    }
+    if (lightgroup.empty()) {
+      lightgroup = LightgroupName(
+          ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs), lightgroupToken));
+    }
+    if (_object->get_lightgroup() != ustring(lightgroup)) {
+      _object->set_lightgroup(ustring(lightgroup));
+      _object->tag_update(lock.scene);
+      // The background takes a dome light's group when the light manager updates
+      lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
+    }
 
     PopulateShaderGraph(lightDs);
   }
@@ -184,8 +246,6 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
   if (_light->is_modified()) {
     _light->tag_update(lock.scene);
   }
-
-  *dirtyBits = DirtyBits::Clean;
 }
 
 void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &lightContainer)
@@ -195,8 +255,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
 
   if (_lightType == HdPrimTypeTokens->domeLight) {
     BackgroundNode *bgNode = graph->create_node<BackgroundNode>();
-    // Bake strength into shader graph, since only the shader is used for background lights
-    bgNode->set_color(_light->get_strength());
+    bgNode->set_color(_domeStrength);
 
     graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
 
@@ -240,7 +299,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
         if (_lightType == HdPrimTypeTokens->domeLight) {
           VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
           mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-          mathNode->set_vector2(_light->get_strength());
+          mathNode->set_vector2(_domeStrength);
 
           graph->connect(blackbodyNode->output("Color"), mathNode->input("Vector1"));
           graph->connect(mathNode->output("Vector"), outputNode->input("Color"));
@@ -322,7 +381,7 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
         else if (_lightType == HdPrimTypeTokens->domeLight) {
           VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
           mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-          mathNode->set_vector2(_light->get_strength());
+          mathNode->set_vector2(_domeStrength);
 
           graph->connect(textureNode->output("Color"), mathNode->input("Vector1"));
           graph->connect(mathNode->output("Vector"), outputNode->input("Color"));

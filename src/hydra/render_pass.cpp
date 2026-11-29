@@ -5,6 +5,9 @@
 
 #include "hydra/render_pass.h"
 #include "hydra/camera.h"
+#include "hydra/geometry.h"
+#include "hydra/light.h"
+#include "hydra/material.h"
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"
@@ -24,6 +27,7 @@
 #include "session/session.h"
 
 #include <pxr/imaging/hd/changeTracker.h>
+#include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
@@ -81,6 +85,32 @@ void HdCyclesRenderPass::ResetConverged()
   }
 }
 
+void HdCyclesRenderPass::SyncAovOutputs(Scene *scene)
+{
+  HdRenderIndex *const renderIndex = GetRenderIndex();
+
+  // Materials first: the attributes their shaders read decide what geometry exports
+  for (const SdfPath &id :
+       renderIndex->GetSprimSubtree(HdPrimTypeTokens->material, SdfPath::AbsoluteRootPath()))
+  {
+    if (auto *const material = static_cast<HdCyclesMaterial *>(
+            renderIndex->GetSprim(HdPrimTypeTokens->material, id)))
+    {
+      material->SyncAovOutputs(*renderIndex, scene);
+    }
+  }
+
+  for (const SdfPath &id : renderIndex->GetRprimIds()) {
+    // The render index hands its rprims out const, but this delegate made them and holds the
+    // scene lock they sync under
+    if (auto *const geometry = dynamic_cast<HdCyclesPrimvarSync *>(
+            const_cast<HdRprim *>(renderIndex->GetRprim(id))))
+    {
+      geometry->SyncAovPrimvars(*renderIndex);
+    }
+  }
+}
+
 void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassState,
                                   const TfTokenVector & /*renderTags*/)
 {
@@ -109,7 +139,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
         // Need to resync passes when denoising is enabled or disabled to update the pass mode
         (settingsVersion != _lastSettingsVersion && scene->integrator->use_denoise_is_modified()))
     {
-      _renderParam->SyncAovBindings(aovBindings);
+      if (_renderParam->SyncAovBindings(aovBindings)) {
+        SyncAovOutputs(scene);
+      }
 
       if (renderDelegate->IsDisplaySupported()) {
         // Update display pass to the first requested color AOV
@@ -430,6 +462,25 @@ void HdCyclesRenderPass::_Sync()
     const GfVec2f shutter = MotionShutter(camera);
     if (_renderParam->SetMotionShutter(shutter[0], shutter[1]) && _synced) {
       _resyncBits |= kSampledBits;
+    }
+  }
+
+  if (_renderParam->lightLevelsVersion != _lastLightLevelsVersion) {
+    _lastLightLevelsVersion = _renderParam->lightLevelsVersion;
+    // Hydra syncs sprims before render passes, so dirtying the lights here would reach them only
+    // on the next sync, and the change tracker's per-prim dirtying needs scene delegate emulation.
+    // The lights take the new levels from their prims now, before this frame renders.
+    for (const TfToken &type : {HdPrimTypeTokens->diskLight,
+                                HdPrimTypeTokens->distantLight,
+                                HdPrimTypeTokens->domeLight,
+                                HdPrimTypeTokens->rectLight,
+                                HdPrimTypeTokens->sphereLight})
+    {
+      for (const SdfPath &id : index->GetSprimSubtree(type, SdfPath::AbsoluteRootPath())) {
+        if (auto *const light = dynamic_cast<HdCyclesLight *>(index->GetSprim(type, id))) {
+          light->SyncLevels(index, _renderParam);
+        }
+      }
     }
   }
 

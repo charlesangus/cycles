@@ -456,7 +456,8 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"renderProgressAnnotation", VtValue(status)},
           {"resetsRequested", VtValue(_renderParam->session->get_reset_requests())},
           {"resetsWritten", VtValue(_renderParam->resetsWritten.load())},
-          {"resetsConverged", VtValue(_renderParam->resetsConverged.load())}};
+          {"resetsConverged", VtValue(_renderParam->resetsConverged.load())},
+          {"aovNames", VtValue(HdCyclesAovNames())}};
 }
 
 HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) const
@@ -476,13 +477,20 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   if (name == HdAovTokens->normal) {
     return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
   }
-  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId ||
-      name == HdAovTokens->elementId)
-  {
+  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
   }
 
-  return HdAovDescriptor();
+  switch (HdCyclesPassForAov(name).channels) {
+    case 1:
+      return HdAovDescriptor(HdFormatFloat32, false, VtValue(0.0f));
+    case 3:
+      return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
+    case 4:
+      return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
+    default:
+      return HdAovDescriptor();
+  }
 }
 
 HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() const
@@ -532,6 +540,11 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
       HdCyclesRenderSettingsTokens->dicingCamera,
       VtValue(std::string()),
   });
+  descriptors.push_back({
+      "Match Light Levels",
+      HdCyclesRenderSettingsTokens->matchLightLevels,
+      VtValue(true),
+  });
 
   for (const char *nodeName : kSettingsNodes) {
     const Node *const node = GetSettingsNode(scene, nodeName);
@@ -574,6 +587,16 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     session->params.sample_subset_length = Integrator::MAX_SAMPLES;
     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
     ++_settingsVersion;
+  }
+  else if (key == HdCyclesRenderSettingsTokens->matchLightLevels) {
+    const bool match = value.IsEmpty() ? true :
+                                         VtValue::Cast<bool>(value).GetWithDefault(
+                                             _renderParam->matchLightLevels);
+    if (match != _renderParam->matchLightLevels) {
+      _renderParam->matchLightLevels = match;
+      ++_renderParam->lightLevelsVersion;
+      ++_settingsVersion;
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->subdivisionSurfaces ||
            key == HdCyclesRenderSettingsTokens->dicingRate ||
@@ -651,6 +674,16 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
               VtValue::Cast<bool>(value).GetWithDefault(scene->integrator->get_motion_blur()));
         }
       }
+      else if (node == scene->background && socket->name == "lightgroup") {
+        // An empty value goes back to the dome light's group
+        if (value.IsEmpty()) {
+          _renderParam->SetBackgroundLightgroup(std::nullopt);
+        }
+        else {
+          SetNodeValue(node, *socket, value);
+          _renderParam->SetBackgroundLightgroup(scene->background->get_lightgroup());
+        }
+      }
       else {
         SetNodeValue(node, *socket, value);
       }
@@ -699,6 +732,9 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
   }
   if (key == HdCyclesRenderSettingsTokens->dicingCamera) {
     return VtValue(_renderParam->subdivision.dicingCamera.GetString());
+  }
+  if (key == HdCyclesRenderSettingsTokens->matchLightLevels) {
+    return VtValue(_renderParam->matchLightLevels);
   }
 
   Node *node = nullptr;
