@@ -529,16 +529,29 @@ bool Session::delayed_reset_buffer_params()
    * rendering the sample. Otherwise e.g. viewport navigation might reset without ever
    * finishing anything. */
   const thread_scoped_lock reset_lock(delayed_reset_.mutex);
-  if (!delayed_reset_.do_reset) {
+  const bool requested = delayed_reset_.do_reset;
+  /* A host edits the scene under its lock and asks for a reset once it has, but this thread may
+   * take the lock in between, as it does after every render and to evict the image cache. The
+   * update below would then take the edits into the render the buffers hold, which would go on
+   * from the samples of the scene before, or stay converged on them, and leave the host no edit
+   * to ask a reset for. Edits taken without a reset restart the render as one, and count as one,
+   * with the parameters of the last. */
+  if (!requested &&
+      (params.background || reset_requests_.load() == 0 || !scene->need_reset(false)))
+  {
     return false;
   }
 
   const thread_scoped_lock buffers_lock(buffers_mutex_);
-  delayed_reset_.do_reset = false;
+  if (requested) {
+    delayed_reset_.do_reset = false;
+    params = delayed_reset_.session_params;
+    buffer_params_ = delayed_reset_.buffer_params;
+  }
+  else {
+    ++reset_requests_;
+  }
   reset_rendering_ = reset_requests_.load();
-
-  params = delayed_reset_.session_params;
-  buffer_params_ = delayed_reset_.buffer_params;
 
   /* Store parameters used for buffers access outside of scene graph. */
   buffer_params_.samples = min(params.samples, Integrator::MAX_SAMPLES);

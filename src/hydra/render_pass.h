@@ -14,6 +14,7 @@
 #include <pxr/usd/sdf/path.h>
 
 #include <array>
+#include <atomic>
 #include <unordered_map>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -66,6 +67,9 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   bool _synced = false;
   PXR_NS::HdDirtyBits _resyncBits = PXR_NS::HdChangeTracker::Clean;
   bool _resyncMeshTopology = false;
+  /* Whether rprims were dirtied to sync again and have not since been rendered by a reset of
+   * their own: the render of before may still finish, and must not count as converged. */
+  std::atomic_bool _resyncPending = false;
   unsigned int _lastLightLevelsVersion = 0;
   PXR_NS::SdfPath _warnedDicingCamera;
   PXR_NS::SdfPath _primaryCamera;

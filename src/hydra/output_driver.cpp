@@ -81,6 +81,11 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
   _renderParam->resetsWritten = rendering;
   _renderParam->resetsConverged = rendering;
 
+  // A render a reset cut short leaves its buffers unconverged: the render of that reset is to come
+  if (rendering != _renderParam->session->get_reset_requests()) {
+    return;
+  }
+
   // Update convergence state of all render buffers
   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindingsLocked()) {
     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {

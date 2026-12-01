@@ -67,6 +67,14 @@ HdCyclesRenderPass::~HdCyclesRenderPass()
 
 bool HdCyclesRenderPass::IsConverged() const
 {
+  /* The buffers hold the latest scene only once the render of the latest reset finished into
+   * them: a render a reset cut short may still mark them converged. */
+  if (_resyncPending ||
+      _renderParam->resetsConverged.load() != _renderParam->session->get_reset_requests())
+  {
+    return false;
+  }
+
   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
     if (aovBinding.renderBuffer && !aovBinding.renderBuffer->IsConverged()) {
       return false;
@@ -123,6 +131,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 
   /* Rendering the rprims _Sync found stale would converge on them. */
   if (ResyncRprims()) {
+    _resyncPending = true;
     ResetConverged();
     return;
   }
@@ -185,6 +194,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       scene->mutex.unlock();
       _resyncBits |= kSampledBits;
       ResyncRprims();
+      _resyncPending = true;
       ResetConverged();
       return;
     }
@@ -247,12 +257,11 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       scene->camera->set_motion_frame_time(-shutterOpen / (shutterClose - shutterOpen));
     }
 
-    // Reset session if the session, scene, camera or AOV bindings changed
-    if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+    // Reset session if the session, scene, camera or AOV bindings changed, or rprims synced
+    // again: those may change nothing the scene tracks, or the session thread may have taken their
+    // edits already, but the render under way began before them
+    if (scene->need_reset() || settingsVersion != _lastSettingsVersion || _resyncPending) {
       _lastSettingsVersion = settingsVersion;
-
-      // Reset convergence state of all render buffers
-      ResetConverged();
 
       // The camera's full size is the data window, so the buffers are all of it
       BufferParams buffer_params;
@@ -270,6 +279,11 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       buffer_params.height = buffer_params.window_height;
 
       session->reset(session->params, buffer_params);
+
+      // After the reset, which waits for the render under way, so that its last write cannot mark
+      // the buffers converged again
+      ResetConverged();
+      _resyncPending = false;
     }
 
     scene->mutex.unlock();
