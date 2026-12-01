@@ -11,6 +11,7 @@
 #include "scene/geometry.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/shader.h"
 #include "util/hash.h"
 
 #include <pxr/imaging/hd/materialBindingSchema.h>
@@ -20,6 +21,8 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/xformSchema.h>
+
+#include <type_traits>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -74,6 +77,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
   const SceneLock lock(renderParam);
 
+  const auto *const session = static_cast<const HdCyclesSession *>(renderParam);
+  _shutterOpen = session->GetMotionShutterOpen();
+  _shutterClose = session->GetMotionShutterClose();
+
   const SdfPath &id = Base::GetId();
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
@@ -92,12 +99,19 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
         sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material,
                                                  Base::GetMaterialId()));
 
+    Shader *const boundShader = material ? material->GetCyclesShader() : nullptr;
+
     array<Node *> usedShaders(1);
-    if (material && material->GetCyclesShader()) {
-      usedShaders[0] = material->GetCyclesShader();
+    if constexpr (std::is_same_v<CyclesBase, CCL_NS::Volume>) {
+      /* Volume::create_volume_mesh builds nothing without a volume shader, so a volume with no
+       * material, or one with only a surface, would never draw. Materials are synced before
+       * rprims, so has_volume_connected is current for the bound graph. */
+      usedShaders[0] = (boundShader && boundShader->has_volume_connected) ?
+                           boundShader :
+                           lock.scene->default_volume;
     }
     else {
-      usedShaders[0] = lock.scene->default_surface;
+      usedShaders[0] = boundShader ? boundShader : lock.scene->default_surface;
     }
 
     for (Node *shader : usedShaders) {
@@ -114,8 +128,12 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
     _geomTransform = GfMatrix4d(1.0);
+    _geomMotion.clear();
     if (auto matrixDs = HdXformSchema::GetFromParent(primDs).GetMatrix()) {
       _geomTransform = matrixDs->GetTypedValue(0.0f);
+      for (const float time : MotionSampleTimes(matrixDs, _shutterOpen, _shutterClose)) {
+        _geomMotion.push_back(matrixDs->GetTypedValue(time));
+      }
     }
   }
 
@@ -154,13 +172,16 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
 
     // Update transforms of all instances
+    const float metersPerUnit = session->GetStageMetersPerUnit();
+    const Transform scale = transform_scale(make_float3(metersPerUnit));
     for (size_t i = 0; i < transforms.size(); ++i) {
-      const float metersPerUnit =
-          static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
+      _instances[i]->set_tfm(scale * convert_transform(_geomTransform * transforms[i]));
 
-      const Transform tfm = transform_scale(make_float3(metersPerUnit)) *
-                            convert_transform(_geomTransform * transforms[i]);
-      _instances[i]->set_tfm(tfm);
+      array<Transform> motion(_geomMotion.size());
+      for (size_t step = 0; step < _geomMotion.size(); ++step) {
+        motion[step] = scale * convert_transform(_geomMotion[step] * transforms[i]);
+      }
+      _instances[i]->set_motion(motion);
     }
   }
 
@@ -244,16 +265,17 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
   const SceneLock lock(renderParam);
   const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
 
-  if (!keep_nodes) {
-    lock.scene->delete_node(_geom);
-  }
-  _geom = nullptr;
-
+  /* Objects go first: removing an object reads its geometry's volume state and used shaders. */
   if (!keep_nodes) {
     lock.scene->delete_nodes(set<Object *>(_instances.begin(), _instances.end()));
   }
   _instances.clear();
   _instances.shrink_to_fit();
+
+  if (!keep_nodes) {
+    lock.scene->delete_node(_geom);
+  }
+  _geom = nullptr;
 }
 
 template<typename Base, typename CyclesBase>

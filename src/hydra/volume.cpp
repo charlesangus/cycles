@@ -39,6 +39,21 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(
         prim.dataSource);
 
+    /* The kernel finds a voxel attribute's image slot through the attribute map, which is only
+     * rebuilt when an attribute is added or removed. Giving an existing attribute a new handle
+     * would leave the map on the old image's slot, and the old image is freed once nothing holds
+     * it, so the kernel would read freed grid memory. Bindings that went away are dropped too. */
+    for (auto it = _geom->attributes.attributes.begin();
+         it != _geom->attributes.attributes.end();)
+    {
+      if (it->element & ATTR_ELEMENT_VOXEL) {
+        _geom->attributes.remove(it++);
+      }
+      else {
+        ++it;
+      }
+    }
+
     for (const TfToken &fieldName : bindings.GetVolumeFieldBindingNames()) {
       auto pathDs = bindings.GetVolumeFieldBinding(fieldName);
       if (!pathDs) {
@@ -85,8 +100,19 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
 
     _geom->merge_grids(scene);
 
+    /* Only voxel attributes changed, and they are not sockets, so without this the geometry
+     * manager would see an unmodified volume: it would keep the bounding mesh built from the
+     * previous grid and the volume manager would keep that grid's octree, so a grid that moved
+     * would be drawn only where the old one was. */
+    _geom->tag_modified();
+
     rebuild = true;
   }
+
+  /* Velocity fields are in units per second, and Cycles advects a volume by velocity times its
+   * scale over the whole shutter. */
+  _geom->set_velocity_scale(
+      float((_shutterClose - _shutterOpen) / GetTimeCodesPerSecond(sceneDelegate)));
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

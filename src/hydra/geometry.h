@@ -9,12 +9,15 @@
 #include "kernel/types.h"
 #include "util/param.h"
 
+#include <pxr/base/gf/matrix4d.h>
 #include <pxr/imaging/hd/rprim.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 class HdRenderIndex;
 PXR_NAMESPACE_CLOSE_SCOPE
+
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -61,6 +64,10 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
   CyclesBase *_geom = nullptr;
   std::vector<CCL_NS::Object *> _instances;
 
+  /* The shutter interval this sync samples motion over, from the render param. */
+  float _shutterOpen = 0.0f;
+  float _shutterClose = 0.0f;
+
  private:
   void Initialize(PXR_NS::HdRenderParam *renderParam);
 
@@ -70,6 +77,8 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
 
   const HdCyclesSession *_session = nullptr;
   PXR_NS::GfMatrix4d _geomTransform;
+  /* The transform at evenly spaced times over the shutter, empty when it does not move. */
+  std::vector<PXR_NS::GfMatrix4d> _geomMotion;
   CCL_NS::ustring _lightgroup;
 };
 

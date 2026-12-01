@@ -5,6 +5,7 @@
 #include "scene/volume.h"
 #include "scene/attribute.h"
 #include "scene/background.h"
+#include "scene/camera.h"
 #include "scene/geometry.h"
 #include "scene/image_vdb.h"
 #include "scene/integrator.h"
@@ -390,6 +391,7 @@ bool VolumeMeshBuilder::empty_grid() const
 struct Vec3Stats {
   double avg[3] = {0.0, 0.0, 0.0};
   double var[3] = {0.0, 0.0, 0.0};
+  double max_abs[3] = {0.0, 0.0, 0.0};
   uint size = 0;
 
   /* Numerically stable way of computing online mean and variance, from Donald Knuth in “The Art
@@ -398,6 +400,7 @@ struct Vec3Stats {
   {
     size++;
     for (int i = 0; i < 3; i++) {
+      max_abs[i] = max(max_abs[i], std::fabs(value[i]));
       const double delta = value[i] - avg[i];
       avg[i] += delta / double(size);
       var[i] += delta * (value[i] - avg[i]);
@@ -409,6 +412,7 @@ struct Vec3Stats {
     if (other.size > 0) {
       const double denom = 1.0 / (double(size + other.size));
       for (int i = 0; i < 3; i++) {
+        max_abs[i] = max(max_abs[i], other.max_abs[i]);
         const double delta = other.avg[i] - avg[i];
         avg[i] += denom * delta * double(other.size);
         var[i] += other.var[i] + denom * delta * delta * double(size) * double(other.size);
@@ -469,9 +473,16 @@ template<typename ChildT> static Vec3Stats compute_stats(const nanovdb::Internal
 
 /** \} */
 
+/* *extent gets how far along each axis velocity advects the volume over the shutter, from
+ * shutter_reach (the longest time, in shutters, from the current frame to either end of the
+ * shutter) and the same robust estimate of the velocity as the padding, which bounds where the
+ * volume is sampled at all. */
 static int estimate_required_velocity_padding(const nanovdb::GridHandle<> &grid,
-                                              const float velocity_scale)
+                                              const float velocity_scale,
+                                              const float shutter_reach,
+                                              float3 *extent)
 {
+  *extent = zero_float3();
   const auto *typed_grid = grid.template grid<nanovdb::Vec3f>(0);
 
   if (typed_grid == nullptr) {
@@ -495,9 +506,12 @@ static int estimate_required_velocity_padding(const nanovdb::GridHandle<> &grid,
   /* A standard score of 2.32635 makes sure only 1% of the values are above `avg + score * std`. */
   const double score = 2.32635;
   double estimated_padding = 0.0f;
+  float advected[3];
   for (int i = 0; i < 3; i++) {
     const double max_velocity = max(std::fabs(stats.avg[i] + score * sqrt(stats.var[i])),
                                     std::fabs(stats.avg[i] - score * sqrt(stats.var[i])));
+    advected[i] = float(min(max_velocity, stats.max_abs[i]) * std::fabs(velocity_scale) *
+                        double(shutter_reach));
     const double max_dist_in_voxel = max_velocity * double(velocity_scale) / voxel_size[i];
 
     /* Clamp padding to half of the volume size, and find the max padding in all 3 dimensions. */
@@ -505,6 +519,8 @@ static int estimate_required_velocity_padding(const nanovdb::GridHandle<> &grid,
         min(max_dist_in_voxel, 0.5 * double(typed_grid->tree().bbox().dim()[i])),
         estimated_padding);
   }
+
+  *extent = make_float3(advected[0], advected[1], advected[2]);
 
   return static_cast<int>(std::ceil(estimated_padding));
 }
@@ -642,6 +658,7 @@ void GeometryManager::create_volume_mesh(const Scene *scene, Volume *volume, Pro
    * as having changed. */
   volume->clear(true);
   volume->need_update_rebuild = true;
+  volume->velocity_extent = zero_float3();
 
   if (!volume_shader) {
     return;
@@ -650,6 +667,9 @@ void GeometryManager::create_volume_mesh(const Scene *scene, Volume *volume, Pro
 #if defined(WITH_OPENVDB) && defined(WITH_NANOVDB)
   /* Create volume mesh builder. */
   VolumeMeshBuilder builder;
+
+  const float frame_time = scene->camera->get_kernel_motion_frame_time();
+  const float shutter_reach = max(fabsf(frame_time), fabsf(1.0f - frame_time));
 
   for (Attribute &attr : volume->attributes.attributes) {
     if (attr.element != ATTR_ELEMENT_VOXEL) {
@@ -676,8 +696,11 @@ void GeometryManager::create_volume_mesh(const Scene *scene, Volume *volume, Pro
 
     /* Add padding based on the maximum velocity vector. */
     if (attr.std == ATTR_STD_VOLUME_VELOCITY && scene->need_motion() != Scene::MOTION_NONE) {
+      float3 extent;
       pad_size = max(pad_size,
-                     estimate_required_velocity_padding(grid, volume->get_velocity_scale()));
+                     estimate_required_velocity_padding(
+                         grid, volume->get_velocity_scale(), shutter_reach, &extent));
+      volume->velocity_extent = max(volume->velocity_extent, extent);
     }
 
     builder.add_grid(grid);

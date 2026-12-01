@@ -29,6 +29,9 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
     /* Disable delay loading and file copying, this has poor performance on network drives. */
     const bool delay_load = false;
     try {
+      /* Blender initialises OpenVDB itself, so nothing in Cycles does. Without it no grid type
+       * is registered and readGrid throws. The call is idempotent and thread-safe. */
+      openvdb::initialize();
       openvdb::io::File file(filePath);
 #  ifdef OPENVDB_USE_DELAYED_LOADING
       file.setCopyMaxBytes(0);
@@ -79,22 +82,25 @@ void HdCyclesField::Sync(HdSceneDelegate *sceneDelegate,
       filename = assetPath.GetAssetPath();
     }
 
-    if (!filename.empty()) {
-      TfToken fieldName;
-      if (auto ds = schema.GetFieldName()) {
-        fieldName = ds->GetTypedValue(0.0f);
-      }
+    TfToken fieldName;
+    if (auto ds = schema.GetFieldName()) {
+      fieldName = ds->GetTypedValue(0.0f);
+    }
 
-      if (!fieldName.IsEmpty()) {
+    {
+      const SceneLock lock(renderParam);
+
+      if (!filename.empty() && !fieldName.IsEmpty()) {
         unique_ptr<ImageLoader> loader = make_unique<HdCyclesVolumeLoader>(filename,
                                                                            fieldName.GetString());
-
-        const SceneLock lock(renderParam);
 
         ImageParams params;
         params.frame = 0.0f;
 
         _handle = lock.scene->image_manager->add_image(std::move(loader), params, false);
+      }
+      else {
+        _handle.clear();
       }
     }
   }

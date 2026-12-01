@@ -86,6 +86,42 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     _stageMetersPerUnit = stageMetersPerUnit;
   }
 
+  /* An explicit integrator motion blur setting, which wins over turning it on whenever the
+   * camera's shutter is open; nullopt goes back to that default. */
+  std::optional<bool> GetMotionBlur() const
+  {
+    return _motionBlur;
+  }
+
+  void SetMotionBlur(std::optional<bool> motionBlur)
+  {
+    _motionBlur = motionBlur;
+  }
+
+  /* The shutter interval, in time codes from the current frame, that geometry is sampled over
+   * for motion blur: closed (open == close) when motion blur is off. Set by the render pass
+   * between syncs, so rprims syncing in parallel read it unlocked. */
+  float GetMotionShutterOpen() const
+  {
+    return _motionShutterOpen;
+  }
+
+  float GetMotionShutterClose() const
+  {
+    return _motionShutterClose;
+  }
+
+  /* Whether the interval changed. */
+  bool SetMotionShutter(const float open, const float close)
+  {
+    if (open == _motionShutterOpen && close == _motionShutterClose) {
+      return false;
+    }
+    _motionShutterOpen = open;
+    _motionShutterClose = close;
+    return true;
+  }
+
   PXR_NS::HdRenderPassAovBinding GetDisplayAovBinding() const
   {
     const CCL_NS::thread_scoped_lock lock(_aovMutex);
@@ -149,7 +185,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::atomic<uint64_t> resetsConverged{0};
 
   /* Set outside Hydra's sync, read by the meshes during it. subdivisionVersion counts the
-   * changes that need every mesh's topology synced again. */
+   * changes that need every subdivided mesh's topology synced again. */
   HdCyclesSubdivisionSettings subdivision;
   unsigned int subdivisionVersion = 0;
   /* Scales the lights to the radiance UsdLux gives them, which Cycles' own units overshoot.
@@ -168,6 +204,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::optional<bool> _backgroundTransparent;
   std::optional<CCL_NS::ustring> _backgroundLightgroup;
   bool _defaultBackgroundTransparent = false;
+  std::optional<bool> _motionBlur;
+  float _motionShutterOpen = 0.0f;
+  float _motionShutterClose = 0.0f;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

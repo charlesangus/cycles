@@ -8,10 +8,10 @@
 #include "hydra/geometry.h"
 #include "hydra/light.h"
 #include "hydra/material.h"
-#include "hydra/mesh.h"
 #include "hydra/output_driver.h"
 #include "hydra/render_buffer.h"
 #include "hydra/render_delegate.h"
+#include "hydra/resync_scene_index.h"
 #include "hydra/session.h"
 
 #ifdef WITH_HYDRA_DISPLAY_DRIVER
@@ -19,15 +19,22 @@
 #endif
 
 #include "scene/camera.h"
+#include "scene/geometry.h"
 #include "scene/integrator.h"
+#include "scene/mesh.h"
 #include "scene/scene.h"
 
 #include "session/session.h"
 
+#include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
+#include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
+
+#include <cmath>
+#include <cstring>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -114,6 +121,12 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
     return;  // Something went wrong and cannot continue without recreating the session
   }
 
+  /* Rendering the rprims _Sync found stale would converge on them. */
+  if (ResyncRprims()) {
+    ResetConverged();
+    return;
+  }
+
   if (scene->mutex.try_lock()) {
     auto *const renderDelegate = static_cast<HdCyclesDelegate *>(
         GetRenderIndex()->GetRenderDelegate());
@@ -151,27 +164,48 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       framing = CameraUtilFraming(GfRect2i(GfVec2i(0), int(vp[2]), int(vp[3])));
     }
 
-    scene->camera->set_full_width(framing.dataWindow.GetWidth());
-    scene->camera->set_full_height(framing.dataWindow.GetHeight());
+    const auto *const camera = static_cast<const HdCyclesCamera *>(renderPassState->GetCamera());
 
-    if (const auto *const camera = static_cast<const HdCyclesCamera *>(
-            renderPassState->GetCamera()))
-    {
-      camera->ApplyCameraSettings(_renderParam, scene->camera);
+    const bool shutterIsOpen = camera && camera->GetShutterOpen() < camera->GetShutterClose();
+    const bool motionBlur = SetMotionBlur(scene, camera);
+    const GfVec2f shutter = MotionShutter(camera);
+    const float shutterOpen = shutter[0];
+    const float shutterClose = shutter[1];
+
+    /* Rprims sampled their motion over the shutter _Sync took from the published camera. A client
+     * that renders through another camera gets them synced again over this one, and this pass
+     * renders nothing, as it would converge on the old motion. */
+    if (camera) {
+      _renderCamera = camera->GetId();
+      if (_renderCamera != _primaryCamera) {
+        _followPrimaryCamera = false;
+      }
+    }
+    if (_renderParam->SetMotionShutter(shutterOpen, shutterClose)) {
+      scene->mutex.unlock();
+      _resyncBits |= kSampledBits;
+      ResyncRprims();
+      ResetConverged();
+      return;
+    }
+
+    if (camera) {
+      camera->ApplyCameraSettings(
+          _renderParam, framing, renderPassState->GetWindowPolicy(), scene->camera);
     }
     else {
       HdCyclesCamera::ApplyCameraSettings(_renderParam,
                                           renderPassState->GetWorldToViewMatrix(),
                                           renderPassState->GetProjectionMatrix(),
                                           renderPassState->GetClipPlanes(),
+                                          renderPassState->GetWindowPolicy(),
+                                          framing,
                                           scene->camera);
     }
 
     // Meshes are diced as seen from the dicing camera, which is the render camera unless the
     // dicing camera setting names another
     Camera *const dicingCamera = scene->dicing_camera;
-    dicingCamera->set_full_width(framing.dataWindow.GetWidth());
-    dicingCamera->set_full_height(framing.dataWindow.GetHeight());
     const SdfPath &dicingCameraPath = _renderParam->subdivision.dicingCamera;
     const auto *const namedDicingCamera =
         dicingCameraPath.IsEmpty() ?
@@ -187,19 +221,30 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
               dicingCameraPath.GetText());
     }
     if (namedDicingCamera) {
-      namedDicingCamera->ApplyCameraSettings(_renderParam, dicingCamera);
+      namedDicingCamera->ApplyCameraSettings(
+          _renderParam, framing, namedDicingCamera->GetWindowPolicy(), dicingCamera);
     }
-    else if (const auto *const camera = static_cast<const HdCyclesCamera *>(
-                 renderPassState->GetCamera()))
-    {
-      camera->ApplyCameraSettings(_renderParam, dicingCamera);
+    else if (camera) {
+      camera->ApplyCameraSettings(
+          _renderParam, framing, renderPassState->GetWindowPolicy(), dicingCamera);
     }
     else {
       HdCyclesCamera::ApplyCameraSettings(_renderParam,
                                           renderPassState->GetWorldToViewMatrix(),
                                           renderPassState->GetProjectionMatrix(),
                                           renderPassState->GetClipPlanes(),
+                                          renderPassState->GetWindowPolicy(),
+                                          framing,
                                           dicingCamera);
+    }
+
+    UpdatePixelDicing(scene, dicingCamera);
+
+    if (shutterIsOpen && motionBlur) {
+      scene->camera->set_shuttertime(shutterClose - shutterOpen);
+      /* Volumes advect by their velocity from the current frame. */
+      scene->camera->set_motion_position(MOTION_POSITION_CUSTOM);
+      scene->camera->set_motion_frame_time(-shutterOpen / (shutterClose - shutterOpen));
     }
 
     // Reset session if the session, scene, camera or AOV bindings changed
@@ -209,14 +254,15 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       // Reset convergence state of all render buffers
       ResetConverged();
 
+      // The camera's full size is the data window, so the buffers are all of it
       BufferParams buffer_params;
-      buffer_params.full_x = static_cast<int>(framing.displayWindow.GetMin()[0]);
-      buffer_params.full_y = static_cast<int>(framing.displayWindow.GetMin()[1]);
-      buffer_params.full_width = static_cast<int>(framing.displayWindow.GetSize()[0]);
-      buffer_params.full_height = static_cast<int>(framing.displayWindow.GetSize()[1]);
+      buffer_params.full_x = 0;
+      buffer_params.full_y = 0;
+      buffer_params.full_width = framing.dataWindow.GetWidth();
+      buffer_params.full_height = framing.dataWindow.GetHeight();
 
-      buffer_params.window_x = framing.dataWindow.GetMinX() - buffer_params.full_x;
-      buffer_params.window_y = framing.dataWindow.GetMinY() - buffer_params.full_y;
+      buffer_params.window_x = 0;
+      buffer_params.window_y = 0;
       buffer_params.window_width = framing.dataWindow.GetWidth();
       buffer_params.window_height = framing.dataWindow.GetHeight();
 
@@ -235,13 +281,189 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
   session->draw();
 }
 
+/* Cycles tessellates only meshes that changed, so a mesh diced in pixel space keeps the
+ * tessellation of where the dicing camera was until it is told to dice again. Dicing again costs
+ * as much as the first time, so a mesh is diced again only when the camera changed the size of a
+ * pixel, which is what the dicing rate is measured in, at its bounds by more than a fifth. */
+void HdCyclesRenderPass::UpdatePixelDicing(Scene *scene, Camera *dicingCamera)
+{
+  std::array<float, 21> dicingView;
+  const Transform dicingMatrix = dicingCamera->get_matrix();
+  std::memcpy(dicingView.data(), &dicingMatrix, sizeof(float) * 12);
+  dicingView[12] = dicingCamera->get_viewplane_left();
+  dicingView[13] = dicingCamera->get_viewplane_right();
+  dicingView[14] = dicingCamera->get_viewplane_bottom();
+  dicingView[15] = dicingCamera->get_viewplane_top();
+  dicingView[16] = float(dicingCamera->get_full_width());
+  dicingView[17] = float(dicingCamera->get_full_height());
+  dicingView[18] = float(dicingCamera->get_camera_type());
+  dicingView[19] = dicingCamera->get_fov();
+  dicingView[20] = dicingCamera->get_nearclip();
+  const bool viewChanged = dicingView != _lastDicingView;
+  _lastDicingView = dicingView;
+
+  constexpr float tolerance = 1.2f;
+  bool cameraUpdated = false;
+  std::unordered_map<const Mesh *, PixelSizes> diced;
+  for (Geometry *const geom : scene->geometry) {
+    if (!geom->is_mesh()) {
+      continue;
+    }
+    Mesh *const mesh = static_cast<Mesh *>(geom);
+    if (mesh->get_subdivision_type() == Mesh::SUBDIVISION_NONE ||
+        mesh->get_subd_adaptive_space() != Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL)
+    {
+      continue;
+    }
+    const auto previous = _dicedPixelSizes.find(mesh);
+    const bool tessellates = mesh->need_tesselation();
+    if (!tessellates && !viewChanged && previous != _dicedPixelSizes.end()) {
+      diced.emplace(mesh, previous->second);
+      continue;
+    }
+
+    /* Geometry tessellation updates the dicing camera the same way before it dices. */
+    if (!cameraUpdated) {
+      dicingCamera->set_screen_size(dicingCamera->get_full_width(),
+                                    dicingCamera->get_full_height());
+      dicingCamera->update(scene);
+      cameraUpdated = true;
+    }
+    PixelSizes sizes;
+    const bool measured = MeasurePixelSizes(dicingCamera, *mesh, sizes);
+
+    /* A mesh with no record and an unchanged view was diced from this view, before its bounds
+     * were known. */
+    bool dice = false;
+    if (!tessellates && viewChanged) {
+      dice = !measured || previous == _dicedPixelSizes.end();
+      for (size_t i = 0; !dice && i < sizes.size(); i++) {
+        const float ratio = sizes[i] / previous->second[i];
+        dice = !(ratio < tolerance && ratio > 1.0f / tolerance);
+      }
+      if (!dice) {
+        diced.emplace(mesh, previous->second);
+        continue;
+      }
+    }
+    if (dice) {
+      mesh->tag_subd_dicing_rate_modified();
+      mesh->tag_update(scene, true);
+    }
+    if (measured) {
+      diced.emplace(mesh, sizes);
+    }
+  }
+  _dicedPixelSizes.swap(diced);
+}
+
+/* The size of a pixel at the corners and centre of the mesh's bounds. */
+bool HdCyclesRenderPass::MeasurePixelSizes(Camera *dicingCamera,
+                                           const Mesh &mesh,
+                                           PixelSizes &sizes)
+{
+  if (!mesh.bounds.valid()) {
+    return false;
+  }
+  const Transform &objectToWorld = mesh.get_subd_objecttoworld();
+  for (int corner = 0; corner < 8; corner++) {
+    const float3 P = make_float3((corner & 1) ? mesh.bounds.max.x : mesh.bounds.min.x,
+                                 (corner & 2) ? mesh.bounds.max.y : mesh.bounds.min.y,
+                                 (corner & 4) ? mesh.bounds.max.z : mesh.bounds.min.z);
+    sizes[corner] = dicingCamera->world_to_raster_size(transform_point(&objectToWorld, P));
+  }
+  sizes[8] = dicingCamera->world_to_raster_size(
+      transform_point(&objectToWorld, mesh.bounds.center()));
+  for (const float size : sizes) {
+    if (!(size > 0.0f) || !std::isfinite(size)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void HdCyclesRenderPass::_MarkCollectionDirty() {}
 
-// Hydra syncs render passes before rprims, so meshes marked dirty here sync this frame
+GfVec2f HdCyclesRenderPass::MotionShutter(const HdCamera *camera) const
+{
+  if (!camera || camera->GetShutterOpen() >= camera->GetShutterClose() ||
+      !_renderParam->GetMotionBlur().value_or(true))
+  {
+    return GfVec2f(0.0f);
+  }
+  return GfVec2f(float(camera->GetShutterOpen()), float(camera->GetShutterClose()));
+}
+
+bool HdCyclesRenderPass::SetMotionBlur(Scene *scene, const HdCamera *camera) const
+{
+  const bool shutterIsOpen = camera && camera->GetShutterOpen() < camera->GetShutterClose();
+  const bool motionBlur = _renderParam->GetMotionBlur().value_or(shutterIsOpen);
+  if (scene->integrator->get_motion_blur() != motionBlur) {
+    scene->integrator->set_motion_blur(motionBlur);
+    scene->integrator->tag_update(scene, Integrator::UPDATE_NONE);
+  }
+  return motionBlur;
+}
+
+/* Hydra syncs the rprims right after the render pass, where a scene index notice must not reach
+ * it, so the rprims _Sync finds stale are dirtied here and sync on the next pass. */
+bool HdCyclesRenderPass::ResyncRprims()
+{
+  if (_resyncBits == HdChangeTracker::Clean && !_resyncMeshTopology) {
+    return false;
+  }
+  HdRenderIndex *const index = GetRenderIndex();
+  if (_resyncBits != HdChangeTracker::Clean) {
+    MarkRprimsDirty(index, _resyncBits);
+  }
+  if (_resyncMeshTopology) {
+    MarkSubdivisionMeshesDirty(index);
+  }
+  _resyncBits = HdChangeTracker::Clean;
+  _resyncMeshTopology = false;
+  return true;
+}
+
+/* Hydra syncs render passes after sprims and before rprims, so rprims syncing for the first time
+ * sample over the shutter and dice under the settings taken here. Those that synced before are
+ * left to _Execute to resync. */
 void HdCyclesRenderPass::_Sync()
 {
   HdRenderIndex *const index = GetRenderIndex();
-  HdChangeTracker &tracker = index->GetChangeTracker();
+
+  /* The render pass learns its camera only after rprims sync, but the camera the client
+   * published as primary has already synced, so rprims sample over its shutter the first time.
+   * After a client rendered through another camera, that camera is followed until the published
+   * one changes, so the two never alternate and resync every frame. */
+  SdfPath primaryCamera;
+  if (HdSceneIndexBaseRefPtr sceneIndex = index->GetTerminalSceneIndex()) {
+    if (HdPathDataSourceHandle ds =
+            HdSceneGlobalsSchema::GetFromSceneIndex(sceneIndex).GetPrimaryCameraPrim())
+    {
+      primaryCamera = ds->GetTypedValue(0.0f);
+    }
+  }
+  if (primaryCamera != _primaryCamera) {
+    _primaryCamera = primaryCamera;
+    _followPrimaryCamera = true;
+  }
+  const SdfPath &shutterCamera = _followPrimaryCamera && !primaryCamera.IsEmpty() ?
+                                     primaryCamera :
+                                     _renderCamera;
+  if (!shutterCamera.IsEmpty()) {
+    const auto *const camera = dynamic_cast<const HdCamera *>(
+        index->GetSprim(HdPrimTypeTokens->camera, shutterCamera));
+    /* A volume adds its velocity field only when it syncs with motion blur already on, and with
+     * the shutter unchanged _Execute would not sync it again once it turns motion blur on. */
+    {
+      const SceneLock lock(_renderParam);
+      SetMotionBlur(lock.scene, camera);
+    }
+    const GfVec2f shutter = MotionShutter(camera);
+    if (_renderParam->SetMotionShutter(shutter[0], shutter[1]) && _synced) {
+      _resyncBits |= kSampledBits;
+    }
+  }
 
   if (_renderParam->lightLevelsVersion != _lastLightLevelsVersion) {
     _lastLightLevelsVersion = _renderParam->lightLevelsVersion;
@@ -262,16 +484,13 @@ void HdCyclesRenderPass::_Sync()
     }
   }
 
-  if (_renderParam->subdivisionVersion == _lastSubdivisionVersion) {
-    return;
-  }
-  _lastSubdivisionVersion = _renderParam->subdivisionVersion;
-
-  for (const SdfPath &id : index->GetRprimIds()) {
-    if (dynamic_cast<const HdCyclesMesh *>(index->GetRprim(id))) {
-      tracker.MarkRprimDirty(id, HdChangeTracker::DirtyTopology);
+  if (_renderParam->subdivisionVersion != _lastSubdivisionVersion) {
+    _lastSubdivisionVersion = _renderParam->subdivisionVersion;
+    if (_synced) {
+      _resyncMeshTopology = true;
     }
   }
+  _synced = true;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
