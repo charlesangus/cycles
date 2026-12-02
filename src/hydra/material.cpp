@@ -30,17 +30,16 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 /* Normalize a material network node name to a full SdfPath. The schema may
- * provide either a full path or a bare identifier. */
+ * provide a full path, a bare identifier, or a path relative to the material
+ * (cycles/Diffuse1, for a shader in a scope under it). */
 static SdfPath MaterialNodeNameToSdfPath(const TfToken &nodeName)
 {
   const std::string &s = nodeName.GetString();
-  if (s.empty()) {
+  if (s.empty() || !SdfPath::IsValidPathString(s)) {
     return SdfPath::EmptyPath();
   }
-  if (s[0] == '/' && SdfPath::IsValidPathString(s)) {
-    return SdfPath(s);
-  }
-  return SdfPath::AbsoluteRootPath().AppendChild(nodeName);
+  const SdfPath path(s);
+  return path.IsAbsolutePath() ? path : SdfPath::AbsoluteRootPath().AppendPath(path);
 }
 
 /* A network node's name as the host knows it: the last element of its path. */
@@ -846,6 +845,10 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
   for (const TfToken &nodeName : nodes.GetNames()) {
     HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+    if (nodePath.IsEmpty()) {
+      Reject("node '" + nodeName.GetString() + "' has a name that is no path");
+      continue;
+    }
 
     NodeDesc nodeDesc = {};
 
