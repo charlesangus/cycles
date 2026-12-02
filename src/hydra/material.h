@@ -8,6 +8,7 @@
 #include "hydra/config.h"
 #include "util/param.h"
 
+#include <string>
 #include <vector>
 
 #include <pxr/imaging/hd/material.h>
@@ -83,9 +84,16 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
 
   std::vector<CCL_NS::ustring> PrimvarAovs() const;
 
+  /* Warns with message and keeps it among the material's rejections. */
+  void Reject(const std::string &message);
+
+  void SyncShaderSettings(PXR_NS::HdMaterialNetworkSchema network);
+
   const HdCyclesSession *_session = nullptr;
   CCL_NS::Shader *_shader = nullptr;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
+  /* What the session could not take of the network as last synced. */
+  std::vector<std::string> _rejections;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

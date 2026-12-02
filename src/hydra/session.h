@@ -10,12 +10,15 @@
 #include "util/param.h"
 #include "util/thread.h"
 
+#include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/renderDelegate.h>
 #include <pxr/usd/sdf/path.h>
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -175,6 +178,32 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
 
+  /* What the session could not take of a material's network (a node type, parameter, value or
+   * connection it does not know), replacing what that material had; none forgets the material.
+   * Materials hold the session const: this is a report to the host, not scene state. */
+  void SetMaterialRejections(const PXR_NS::SdfPath &material,
+                             const std::vector<std::string> &rejections) const
+  {
+    const CCL_NS::thread_scoped_lock lock(_rejectionsMutex);
+    if (rejections.empty()) {
+      _materialRejections.erase(material);
+    }
+    else {
+      _materialRejections[material] = rejections;
+    }
+  }
+
+  /* Each material with rejections, by path, and its rejections as a std::vector<std::string>. */
+  PXR_NS::VtDictionary GetMaterialRejections() const
+  {
+    const CCL_NS::thread_scoped_lock lock(_rejectionsMutex);
+    PXR_NS::VtDictionary ret;
+    for (const auto &material : _materialRejections) {
+      ret[material.first.GetString()] = PXR_NS::VtValue(material.second);
+    }
+    return ret;
+  }
+
   CCL_NS::Session *session;
   bool keep_nodes;
 
@@ -207,6 +236,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::optional<bool> _motionBlur;
   float _motionShutterOpen = 0.0f;
   float _motionShutterClose = 0.0f;
+  mutable CCL_NS::thread_mutex _rejectionsMutex;
+  mutable std::map<PXR_NS::SdfPath, std::vector<std::string>> _materialRejections;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
