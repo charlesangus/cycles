@@ -651,6 +651,9 @@ bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
 
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
+      if (_untypedNodes.count(nodePath)) {
+        continue;
+      }
       TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
       continue;
     }
@@ -725,6 +728,9 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
 
     const auto srcNodeIt = _nodes.find(upstreamNodePath);
     if (srcNodeIt == _nodes.end()) {
+      if (_untypedNodes.count(upstreamNodePath)) {
+        continue;
+      }
       Reject("node '" + NodeName(upstreamNodePath) + "', connected to input '" +
              dstSocketName.GetString() + "' of node '" + NodeName(nodePath) + "', was not made");
       continue;
@@ -835,6 +841,7 @@ std::vector<ustring> HdCyclesMaterial::PrimvarAovs() const
 void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
 {
   _nodes.clear();
+  _untypedNodes.clear();
   _rejections.clear();
 
   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
@@ -863,6 +870,11 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
                                           nodeSchema.GetNodeIdentifier()->GetTypedValue(0.0f) :
                                           TfToken();
       const std::string &nodeTypeId = nodeTypeIdToken.GetString();
+
+      if (nodeTypeId.empty()) {
+        _untypedNodes.insert(nodePath);
+        continue;
+      }
 
       ustring cyclesType(nodeTypeId);
       if (nodeTypeId.starts_with("cycles_") || nodeTypeId.starts_with("cycles:")) {
@@ -910,6 +922,9 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
 
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
+      if (_untypedNodes.count(nodePath)) {
+        continue;
+      }
       TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
       continue;
     }
@@ -932,6 +947,9 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
 
     const auto nodeIt = _nodes.find(upstreamNodePath);
     if (nodeIt == _nodes.end()) {
+      if (_untypedNodes.count(upstreamNodePath)) {
+        continue;
+      }
       Reject("node '" + NodeName(upstreamNodePath) + "', connected to the " +
              terminalName.GetString() + " terminal, was not made");
       continue;

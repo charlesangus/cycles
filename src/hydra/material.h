@@ -9,6 +9,7 @@
 #include "util/param.h"
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <pxr/imaging/hd/material.h>
@@ -93,6 +94,9 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   CCL_NS::Shader *_shader = nullptr;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
   /* What the session could not take of the network as last synced. */
+  /* Nodes Hydra listed with no type id (removed upstream): skipped silently. */
+  std::unordered_set<PXR_NS::SdfPath, PXR_NS::SdfPath::Hash> _untypedNodes;
+
   std::vector<std::string> _rejections;
 };
 
