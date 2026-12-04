@@ -428,6 +428,14 @@ class MxProceduralNode : public ShaderNode {
   NODE_SOCKET_API(float, diminish)
   NODE_SOCKET_API(float3, texcoord)
   NODE_SOCKET_API(float3, position)
+  NODE_SOCKET_API(float3, freq)
+  NODE_SOCKET_API(float3, offset)
+  NODE_SOCKET_API(float, jitter)
+  NODE_SOCKET_API(float, outmin)
+  NODE_SOCKET_API(float, outmax)
+  NODE_SOCKET_API(bool, clampoutput)
+  NODE_SOCKET_API(int, noise_type)
+  NODE_SOCKET_API(int, style)
 };
 
 class MxNoise2DNode : public MxProceduralNode {
@@ -458,6 +466,81 @@ class MxCellNoise2DNode : public MxProceduralNode {
 class MxCellNoise3DNode : public MxProceduralNode {
  public:
   SHADER_NODE_CLASS(MxCellNoise3DNode)
+};
+
+/* MaterialX worleynoise2d/3d. Output types are float, vector2 and vector3. The result is exposed
+ * as value (first channel) and vector (first three channels). */
+
+class MxWorleyNoise2DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxWorleyNoise2DNode)
+};
+
+class MxWorleyNoise3DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxWorleyNoise3DNode)
+};
+
+/* MaterialX unifiednoise2d/3d, evaluated as one node (the float output of the stdlib nodegraph).
+ * The MaterialX input "type" is exposed as noise_type, as type is taken by the node itself. */
+
+class MxUnifiedNoise2DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxUnifiedNoise2DNode)
+};
+
+class MxUnifiedNoise3DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxUnifiedNoise3DNode)
+};
+
+/* MaterialX hextiledimage and hextilednormalmap. The image is loaded through the image manager
+ * exactly as ImageTextureNode does. The MaterialX input "default" is exposed as default_value
+ * (rgb) and default_alpha (color4 alpha); it is the result when no file is set. */
+
+class MxHextileNode : public ImageSlotTextureNode {
+ public:
+  explicit MxHextileNode(const NodeType *node_type) : ImageSlotTextureNode(node_type) {}
+
+  ImageParams image_params() const;
+  void update_images(const SVMCompiler &compiler) override;
+  ShaderNodeType shader_node_type() const override;
+
+  NODE_SOCKET_API(ustring, filename)
+  NODE_SOCKET_API(ustring, colorspace)
+  NODE_SOCKET_API(ImageAlphaType, alpha_type)
+  NODE_SOCKET_API(InterpolationType, interpolation)
+  NODE_SOCKET_API(ExtensionType, extension)
+  NODE_SOCKET_API(float3, default_value)
+  NODE_SOCKET_API(float, default_alpha)
+  NODE_SOCKET_API(float3, texcoord)
+  NODE_SOCKET_API(float2, tiling)
+  NODE_SOCKET_API(float, rotation)
+  NODE_SOCKET_API(float2, rotationrange)
+  NODE_SOCKET_API(float, scale)
+  NODE_SOCKET_API(float2, scalerange)
+  NODE_SOCKET_API(float, offset)
+  NODE_SOCKET_API(float2, offsetrange)
+  NODE_SOCKET_API(float, falloff)
+  NODE_SOCKET_API(float, falloffcontrast)
+  NODE_SOCKET_API(float3, lumacoeffs)
+  NODE_SOCKET_API(float, strength)
+  NODE_SOCKET_API(bool, flip_g)
+  NODE_SOCKET_API(float3, normal)
+  NODE_SOCKET_API(float3, tangent)
+  NODE_SOCKET_API(float3, bitangent)
+};
+
+class MxHextileImageNode : public MxHextileNode {
+ public:
+  SHADER_NODE_NO_CLONE_CLASS(MxHextileImageNode)
+  ShaderNode *clone(ShaderGraph *graph) const override;
+};
+
+class MxHextileNormalMapNode : public MxHextileNode {
+ public:
+  SHADER_NODE_NO_CLONE_CLASS(MxHextileNormalMapNode)
+  ShaderNode *clone(ShaderGraph *graph) const override;
 };
 
 class MappingNode : public ShaderNode {

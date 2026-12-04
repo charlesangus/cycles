@@ -85,6 +85,7 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/math.h
   svm/math_util.h
   svm/mix.h
+  svm/mx_hextile.h
   svm/mx_noise.h
   svm/mx_procedural.h
   svm/node_types.h

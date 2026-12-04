@@ -316,9 +316,9 @@ enum NodeNoiseType : uint {
 
 /* MaterialX procedural nodes (mx_noise2d/3d, mx_fractal2d/3d, mx_cellnoise2d/3d). */
 enum NodeMxFunction : uint {
-  NODE_MX_NOISE,
-  NODE_MX_FRACTAL,
-  NODE_MX_CELLNOISE,
+  NODE_MX_FUNC_NOISE,
+  NODE_MX_FUNC_FRACTAL,
+  NODE_MX_FUNC_CELLNOISE,
 };
 
 /* Channel count of the result. color3 is vector3 and color4 is vector4. */

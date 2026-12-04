@@ -735,6 +735,81 @@ struct SVMNodeMxNoise {
 static_assert(alignof(SVMNodeMxNoise) <= alignof(uint));
 static_assert(sizeof(SVMNodeMxNoise) % sizeof(uint) == 0);
 
+/* NODE_MX_WORLEY */
+struct SVMNodeMxWorley {
+  uint dimensions;
+  NodeMxOutputType output_type;
+  uint style;
+  SVMInputFloat3 coord;
+  SVMInputFloat jitter;
+  SVMStackOffset value_offset;
+  SVMStackOffset vector_offset;
+  uint8_t _pad[2];
+};
+static_assert(alignof(SVMNodeMxWorley) <= alignof(uint));
+static_assert(sizeof(SVMNodeMxWorley) % sizeof(uint) == 0);
+
+/* NODE_MX_UNIFIED */
+struct SVMNodeMxUnified {
+  uint dimensions;
+  uint noise_type;
+  uint style;
+  uint clamp_output;
+  SVMInputFloat3 coord;
+  SVMInputFloat3 freq;
+  SVMInputFloat3 offset;
+  SVMInputFloat jitter;
+  SVMInputFloat outmin;
+  SVMInputFloat outmax;
+  SVMInputInt octaves;
+  SVMInputFloat lacunarity;
+  SVMInputFloat diminish;
+  SVMStackOffset value_offset;
+  uint8_t _pad[3];
+};
+static_assert(alignof(SVMNodeMxUnified) <= alignof(uint));
+static_assert(sizeof(SVMNodeMxUnified) % sizeof(uint) == 0);
+
+/* NODE_MX_HEXTILE / NODE_MX_HEXTILE_DERIVATIVE */
+struct SVMNodeMxHextile {
+  int id;
+  uint is_normal_map;
+  float tiling_x;
+  float tiling_y;
+  float rotation_min;
+  float rotation_max;
+  float scale_min;
+  float scale_max;
+  float offset_min;
+  float offset_max;
+  float luma_x;
+  float luma_y;
+  float luma_z;
+  float default_x;
+  float default_y;
+  float default_z;
+  float default_w;
+  SVMInputFloat3 coord;
+  SVMInputFloat rotation;
+  SVMInputFloat scale;
+  SVMInputFloat offset;
+  SVMInputFloat falloff;
+  SVMInputFloat falloff_contrast;
+  SVMInputFloat strength;
+  SVMInputFloat3 normal;
+  SVMInputFloat3 tangent;
+  SVMInputFloat3 bitangent;
+  uint8_t image_flags;
+  uint8_t has_image;
+  uint8_t flip_g;
+  uint8_t has_bitangent;
+  SVMStackOffset out_offset;
+  SVMStackOffset alpha_offset;
+  uint8_t _pad[2];
+};
+static_assert(alignof(SVMNodeMxHextile) <= alignof(uint));
+static_assert(sizeof(SVMNodeMxHextile) % sizeof(uint) == 0);
+
 /* NODE_TEX_GRADIENT */
 struct SVMNodeTexGradient {
   NodeGradientType gradient_type;

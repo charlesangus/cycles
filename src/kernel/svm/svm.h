@@ -60,6 +60,7 @@
 #include "kernel/svm/mapping.h"
 #include "kernel/svm/math.h"
 #include "kernel/svm/mix.h"
+#include "kernel/svm/mx_hextile.h"
 #include "kernel/svm/mx_procedural.h"
 #include "kernel/svm/noisetex.h"
 #include "kernel/svm/normal.h"
@@ -478,6 +479,21 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       break;
       SVM_CASE(NODE_MX_NOISE)
       svm_node_mx_noise(stack, svm_node_get<SVMNodeMxNoise>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_WORLEY)
+      svm_node_mx_worley(stack, svm_node_get<SVMNodeMxWorley>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_UNIFIED)
+      svm_node_mx_unified(stack, svm_node_get<SVMNodeMxUnified>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_HEXTILE)
+      svm_node_mx_hextile<float3>(kg, sd, stack, svm_node_get<SVMNodeMxHextile>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_HEXTILE_DERIVATIVE)
+      IF_NOT_KERNEL_NODES_FEATURE(VOLUME)
+      {
+        svm_node_mx_hextile<dual3>(kg, sd, stack, svm_node_get<SVMNodeMxHextile>(kg, &offset));
+      }
       break;
       SVM_CASE(NODE_TEX_WHITE_NOISE)
       svm_node_tex_white_noise(stack, svm_node_get<SVMNodeTexWhiteNoise>(kg, &offset));

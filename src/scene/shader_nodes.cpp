@@ -1648,9 +1648,9 @@ static void mx_compile(SVMCompiler &compiler,
                        const int dimensions,
                        const int output_type)
 {
-  const bool has_amplitude = (function != NODE_MX_CELLNOISE);
-  const bool has_pivot = (function == NODE_MX_NOISE);
-  const bool has_fractal = (function == NODE_MX_FRACTAL);
+  const bool has_amplitude = (function != NODE_MX_FUNC_CELLNOISE);
+  const bool has_pivot = (function == NODE_MX_FUNC_NOISE);
+  const bool has_fractal = (function == NODE_MX_FUNC_FRACTAL);
 
   SVMNodeMxNoise data = {};
   data.function = function;
@@ -1684,28 +1684,438 @@ static void mx_compile(SVMCompiler &compiler,
 
 void MxNoise2DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_NOISE, 2, output_type);
+  mx_compile(compiler, this, NODE_MX_FUNC_NOISE, 2, output_type);
 }
 void MxNoise3DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_NOISE, 3, output_type);
+  mx_compile(compiler, this, NODE_MX_FUNC_NOISE, 3, output_type);
 }
 void MxFractal2DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_FRACTAL, 2, output_type);
+  mx_compile(compiler, this, NODE_MX_FUNC_FRACTAL, 2, output_type);
 }
 void MxFractal3DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_FRACTAL, 3, output_type);
+  mx_compile(compiler, this, NODE_MX_FUNC_FRACTAL, 3, output_type);
 }
 void MxCellNoise2DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_CELLNOISE, 2, NODE_MX_OUT_FLOAT);
+  mx_compile(compiler, this, NODE_MX_FUNC_CELLNOISE, 2, NODE_MX_OUT_FLOAT);
 }
 void MxCellNoise3DNode::compile(SVMCompiler &compiler)
 {
-  mx_compile(compiler, this, NODE_MX_CELLNOISE, 3, NODE_MX_OUT_FLOAT);
+  mx_compile(compiler, this, NODE_MX_FUNC_CELLNOISE, 3, NODE_MX_OUT_FLOAT);
 }
+
+/* Worley noise: float, vector2 and vector3 outputs. */
+
+static NodeEnum &mx_worley_output_type_enum()
+{
+  static NodeEnum output_type_enum;
+  if (output_type_enum.empty()) {
+    output_type_enum.insert("float", NODE_MX_OUT_FLOAT);
+    output_type_enum.insert("vector2", NODE_MX_OUT_VECTOR2);
+    output_type_enum.insert("vector3", NODE_MX_OUT_VECTOR3);
+  }
+  return output_type_enum;
+}
+
+static NodeEnum &mx_worley_style_enum()
+{
+  static NodeEnum style_enum;
+  if (style_enum.empty()) {
+    style_enum.insert("distance", 0);
+    style_enum.insert("solid", 1);
+  }
+  return style_enum;
+}
+
+static NodeEnum &mx_unified_noise_type_enum()
+{
+  static NodeEnum noise_type_enum;
+  if (noise_type_enum.empty()) {
+    noise_type_enum.insert("perlin", 0);
+    noise_type_enum.insert("cell", 1);
+    noise_type_enum.insert("worley", 2);
+    noise_type_enum.insert("fractal", 3);
+  }
+  return noise_type_enum;
+}
+
+NODE_DEFINE(MxWorleyNoise2DNode)
+{
+  NodeType *type = NodeType::add("mx_worleynoise2d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_worley_output_type_enum(), NODE_MX_OUT_FLOAT);
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV);
+  SOCKET_IN_FLOAT(jitter, "Jitter", 1.0f);
+  SOCKET_ENUM(style, "Style", mx_worley_style_enum(), 0);
+  type->register_output(ustring("value"), ustring("Value"), SocketType::FLOAT);
+  type->register_output(ustring("vector"), ustring("Vector"), SocketType::VECTOR);
+
+  return type;
+}
+
+NODE_DEFINE(MxWorleyNoise3DNode)
+{
+  NodeType *type = NodeType::add("mx_worleynoise3d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_worley_output_type_enum(), NODE_MX_OUT_FLOAT);
+  SOCKET_IN_POINT(position, "Position", zero_float3(), SocketType::LINK_POSITION);
+  SOCKET_IN_FLOAT(jitter, "Jitter", 1.0f);
+  SOCKET_ENUM(style, "Style", mx_worley_style_enum(), 0);
+  type->register_output(ustring("value"), ustring("Value"), SocketType::FLOAT);
+  type->register_output(ustring("vector"), ustring("Vector"), SocketType::VECTOR);
+
+  return type;
+}
+
+#define MX_DEFINE_UNIFIED_COMMON_SOCKETS(freq_default) \
+  SOCKET_IN_VECTOR(freq, "Freq", freq_default); \
+  SOCKET_IN_VECTOR(offset, "Offset", zero_float3()); \
+  SOCKET_IN_FLOAT(jitter, "Jitter", 1.0f); \
+  SOCKET_IN_FLOAT(outmin, "Outmin", 0.0f); \
+  SOCKET_IN_FLOAT(outmax, "Outmax", 1.0f); \
+  SOCKET_BOOLEAN(clampoutput, "Clampoutput", true); \
+  MX_DEFINE_FRACTAL_SOCKETS() \
+  SOCKET_ENUM(noise_type, "Noise Type", mx_unified_noise_type_enum(), 0); \
+  SOCKET_ENUM(style, "Style", mx_worley_style_enum(), 0); \
+  type->register_output(ustring("value"), ustring("Value"), SocketType::FLOAT);
+
+NODE_DEFINE(MxUnifiedNoise2DNode)
+{
+  NodeType *type = NodeType::add("mx_unifiednoise2d", create, NodeType::SHADER);
+
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV);
+  MX_DEFINE_UNIFIED_COMMON_SOCKETS(one_float3())
+
+  return type;
+}
+
+NODE_DEFINE(MxUnifiedNoise3DNode)
+{
+  NodeType *type = NodeType::add("mx_unifiednoise3d", create, NodeType::SHADER);
+
+  SOCKET_IN_POINT(position, "Position", zero_float3(), SocketType::LINK_POSITION);
+  MX_DEFINE_UNIFIED_COMMON_SOCKETS(one_float3())
+
+  return type;
+}
+
+MxWorleyNoise2DNode::MxWorleyNoise2DNode() : MxProceduralNode(get_node_type()) {}
+MxWorleyNoise3DNode::MxWorleyNoise3DNode() : MxProceduralNode(get_node_type()) {}
+MxUnifiedNoise2DNode::MxUnifiedNoise2DNode() : MxProceduralNode(get_node_type()) {}
+MxUnifiedNoise3DNode::MxUnifiedNoise3DNode() : MxProceduralNode(get_node_type()) {}
+
+static void mx_compile_worley(SVMCompiler &compiler,
+                              ShaderNode *node,
+                              const int dimensions,
+                              const int output_type,
+                              const int style)
+{
+  SVMNodeMxWorley data = {};
+  data.dimensions = uint(dimensions);
+  data.output_type = NodeMxOutputType(output_type);
+  data.style = uint(style);
+  data.coord = compiler.input_float3(dimensions == 2 ? "Texcoord" : "Position");
+  data.jitter = compiler.input_float("Jitter");
+  data.value_offset = compiler.output("Value");
+  data.vector_offset = compiler.output("Vector");
+  compiler.add_node(node, NODE_MX_WORLEY, data);
+}
+
+static void mx_compile_unified(SVMCompiler &compiler,
+                               ShaderNode *node,
+                               const int dimensions,
+                               const int noise_type,
+                               const int style,
+                               const bool clamp_output)
+{
+  SVMNodeMxUnified data = {};
+  data.dimensions = uint(dimensions);
+  data.noise_type = uint(noise_type);
+  data.style = uint(style);
+  data.clamp_output = clamp_output ? 1u : 0u;
+  data.coord = compiler.input_float3(dimensions == 2 ? "Texcoord" : "Position");
+  data.freq = compiler.input_float3("Freq");
+  data.offset = compiler.input_float3("Offset");
+  data.jitter = compiler.input_float("Jitter");
+  data.outmin = compiler.input_float("Outmin");
+  data.outmax = compiler.input_float("Outmax");
+  data.octaves = compiler.input_int("Octaves");
+  data.lacunarity = compiler.input_float("Lacunarity");
+  data.diminish = compiler.input_float("Diminish");
+  data.value_offset = compiler.output("Value");
+  compiler.add_node(node, NODE_MX_UNIFIED, data);
+}
+
+void MxWorleyNoise2DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_worley(compiler, this, 2, output_type, style);
+}
+void MxWorleyNoise3DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_worley(compiler, this, 3, output_type, style);
+}
+void MxUnifiedNoise2DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_unified(compiler, this, 2, noise_type, style, clampoutput);
+}
+void MxUnifiedNoise3DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_unified(compiler, this, 3, noise_type, style, clampoutput);
+}
+
+void MxWorleyNoise2DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxWorleyNoise3DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxUnifiedNoise2DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxUnifiedNoise3DNode::compile(OSLCompiler & /*compiler*/) {}
+
+/* MaterialX hextiledimage and hextilednormalmap. */
+
+#define MX_DEFINE_HEXTILE_COMMON_SOCKETS() \
+  SOCKET_STRING(filename, "Filename", ustring()); \
+  SOCKET_STRING(colorspace, "Colorspace", u_colorspace_auto); \
+  SOCKET_ENUM(alpha_type, "Alpha Type", mx_hextile_alpha_type_enum(), IMAGE_ALPHA_AUTO); \
+  SOCKET_ENUM( \
+      interpolation, "Interpolation", mx_hextile_interpolation_enum(), INTERPOLATION_LINEAR); \
+  SOCKET_ENUM(extension, "Extension", mx_hextile_extension_enum(), EXTENSION_REPEAT); \
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV); \
+  SOCKET_POINT2(tiling, "Tiling", make_float2(1.0f, 1.0f)); \
+  SOCKET_IN_FLOAT(rotation, "Rotation", 1.0f); \
+  SOCKET_POINT2(rotationrange, "Rotation Range", make_float2(0.0f, 360.0f)); \
+  SOCKET_IN_FLOAT(scale, "Scale", 1.0f); \
+  SOCKET_POINT2(scalerange, "Scale Range", make_float2(0.5f, 2.0f)); \
+  SOCKET_IN_FLOAT(offset, "Offset", 1.0f); \
+  SOCKET_POINT2(offsetrange, "Offset Range", make_float2(0.0f, 1.0f)); \
+  SOCKET_IN_FLOAT(falloff, "Falloff", 0.5f);
+
+static NodeEnum &mx_hextile_alpha_type_enum()
+{
+  static NodeEnum e;
+  if (e.empty()) {
+    e.insert("auto", IMAGE_ALPHA_AUTO);
+    e.insert("unassociated", IMAGE_ALPHA_UNASSOCIATED);
+    e.insert("associated", IMAGE_ALPHA_ASSOCIATED);
+    e.insert("channel_packed", IMAGE_ALPHA_CHANNEL_PACKED);
+    e.insert("ignore", IMAGE_ALPHA_IGNORE);
+  }
+  return e;
+}
+
+static NodeEnum &mx_hextile_interpolation_enum()
+{
+  static NodeEnum e;
+  if (e.empty()) {
+    e.insert("closest", INTERPOLATION_CLOSEST);
+    e.insert("linear", INTERPOLATION_LINEAR);
+    e.insert("cubic", INTERPOLATION_CUBIC);
+    e.insert("smart", INTERPOLATION_SMART);
+  }
+  return e;
+}
+
+static NodeEnum &mx_hextile_extension_enum()
+{
+  static NodeEnum e;
+  if (e.empty()) {
+    e.insert("periodic", EXTENSION_REPEAT);
+    e.insert("clamp", EXTENSION_EXTEND);
+    e.insert("black", EXTENSION_CLIP);
+    e.insert("mirror", EXTENSION_MIRROR);
+  }
+  return e;
+}
+
+NODE_DEFINE(MxHextileImageNode)
+{
+  NodeType *type = NodeType::add("mx_hextiledimage", create, NodeType::SHADER);
+
+  MX_DEFINE_HEXTILE_COMMON_SOCKETS()
+  SOCKET_COLOR(default_value, "Default", zero_float3());
+  SOCKET_FLOAT(default_alpha, "Default Alpha", 0.0f);
+  SOCKET_IN_FLOAT(falloffcontrast, "Falloff Contrast", 0.5f);
+  SOCKET_COLOR(lumacoeffs, "Lumacoeffs", make_float3(0.2722287f, 0.6740818f, 0.0536895f));
+
+  SOCKET_OUT_COLOR(color, "Color");
+  SOCKET_OUT_FLOAT(alpha, "Alpha");
+
+  return type;
+}
+
+NODE_DEFINE(MxHextileNormalMapNode)
+{
+  NodeType *type = NodeType::add("mx_hextilednormalmap", create, NodeType::SHADER);
+
+  MX_DEFINE_HEXTILE_COMMON_SOCKETS()
+  SOCKET_VECTOR(default_value, "Default", make_float3(0.5f, 0.5f, 1.0f));
+  SOCKET_IN_FLOAT(strength, "Strength", 1.0f);
+  SOCKET_BOOLEAN(flip_g, "Flip G", false);
+  SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
+  SOCKET_IN_VECTOR(tangent, "Tangent", zero_float3(), SocketType::LINK_TANGENT);
+  SOCKET_IN_VECTOR(bitangent, "Bitangent", zero_float3());
+
+  SOCKET_OUT_NORMAL(normal_out, "Normal");
+
+  return type;
+}
+
+MxHextileImageNode::MxHextileImageNode() : MxHextileNode(get_node_type())
+{
+  colorspace = u_colorspace_scene_linear;
+}
+
+MxHextileNormalMapNode::MxHextileNormalMapNode() : MxHextileNode(get_node_type())
+{
+  colorspace = u_colorspace_data;
+}
+
+ShaderNode *MxHextileImageNode::clone(ShaderGraph *graph) const
+{
+  MxHextileImageNode *node = graph->create_node<MxHextileImageNode>(*this);
+  node->handle = handle;
+  return node;
+}
+
+ShaderNode *MxHextileNormalMapNode::clone(ShaderGraph *graph) const
+{
+  MxHextileNormalMapNode *node = graph->create_node<MxHextileNormalMapNode>(*this);
+  node->handle = handle;
+  return node;
+}
+
+ImageParams MxHextileNode::image_params() const
+{
+  ImageParams params;
+  params.animated = false;
+  params.interpolation = interpolation;
+  params.extension = extension;
+  params.alpha_type = alpha_type;
+  params.colorspace = colorspace;
+  return params;
+}
+
+ShaderNodeType MxHextileNode::shader_node_type() const
+{
+  return NODE_MX_HEXTILE;
+}
+
+void MxHextileNode::update_images(const SVMCompiler &compiler)
+{
+  if (filename.empty()) {
+    return;
+  }
+
+  if (handle.empty()) {
+    ImageManager *image_manager = compiler.scene->image_manager.get();
+    handle = image_manager->add_image(filename.string(), image_params());
+  }
+
+  const ImageMetaData metadata = handle.metadata(compiler.progress);
+  if (metadata.has_tiles_and_mipmaps && compiler.scene->image_manager->get_use_texture_cache()) {
+    set_need_derivatives();
+  }
+}
+
+static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const bool normal_map)
+{
+  node->update_images(compiler);
+
+  SVMNodeMxHextile data = {};
+  data.is_normal_map = normal_map ? 1u : 0u;
+
+  const bool has_image = !node->get_filename().empty() && !node->handle.empty();
+  data.has_image = has_image ? 1 : 0;
+  data.id = has_image ? node->handle.kernel_id() : -1;
+
+  uint flags = 0;
+  if (has_image) {
+    const ImageMetaData metadata = node->handle.metadata(compiler.progress);
+    if (metadata.is_compressible_as_srgb) {
+      flags |= NODE_IMAGE_COMPRESS_AS_SRGB;
+    }
+    if (!normal_map && !node->output("Alpha")->links.empty()) {
+      const ImageAlphaType alpha_type = node->get_alpha_type();
+      const bool unassociate_alpha = !(ColorSpaceManager::colorspace_is_data(
+                                           node->get_colorspace()) ||
+                                       alpha_type == IMAGE_ALPHA_CHANNEL_PACKED ||
+                                       alpha_type == IMAGE_ALPHA_IGNORE);
+      if (unassociate_alpha) {
+        flags |= NODE_IMAGE_ALPHA_UNASSOCIATE;
+      }
+    }
+  }
+  data.image_flags = uint8_t(flags);
+
+  const float2 tiling = node->get_tiling();
+  const float2 rotation_range = node->get_rotationrange();
+  const float2 scale_range = node->get_scalerange();
+  const float2 offset_range = node->get_offsetrange();
+  data.tiling_x = tiling.x;
+  data.tiling_y = tiling.y;
+  data.rotation_min = rotation_range.x;
+  data.rotation_max = rotation_range.y;
+  data.scale_min = scale_range.x;
+  data.scale_max = scale_range.y;
+  data.offset_min = offset_range.x;
+  data.offset_max = offset_range.y;
+
+  const float3 default_value = node->get_default_value();
+  data.default_x = default_value.x;
+  data.default_y = default_value.y;
+  data.default_z = default_value.z;
+  data.default_w = node->get_default_alpha();
+
+  data.coord = compiler.input_float3("Texcoord");
+  data.rotation = compiler.input_float("Rotation");
+  data.scale = compiler.input_float("Scale");
+  data.offset = compiler.input_float("Offset");
+  data.falloff = compiler.input_float("Falloff");
+
+  const SVMInputFloat zero = {__float_as_uint(0.0f)};
+  const SVMInputFloat3 zero3 = {zero, zero, zero};
+  if (normal_map) {
+    data.luma_x = 0.0f;
+    data.luma_y = 0.0f;
+    data.luma_z = 0.0f;
+    data.falloff_contrast = zero;
+    data.strength = compiler.input_float("Strength");
+    data.flip_g = node->get_flip_g() ? 1 : 0;
+    data.normal = compiler.input_float3("Normal");
+    data.tangent = compiler.input_float3("Tangent");
+    data.has_bitangent = node->input("Bitangent")->link ? 1 : 0;
+    data.bitangent = data.has_bitangent ? compiler.input_float3("Bitangent") : zero3;
+    data.out_offset = compiler.output("Normal");
+    data.alpha_offset = SVM_STACK_INVALID;
+  }
+  else {
+    const float3 luma = node->get_lumacoeffs();
+    data.luma_x = luma.x;
+    data.luma_y = luma.y;
+    data.luma_z = luma.z;
+    data.falloff_contrast = compiler.input_float("Falloff Contrast");
+    data.strength = zero;
+    data.normal = zero3;
+    data.tangent = zero3;
+    data.bitangent = zero3;
+    data.out_offset = compiler.output("Color");
+    data.alpha_offset = compiler.output("Alpha");
+  }
+
+  compiler.add_node(node, NODE_MX_HEXTILE, data);
+}
+
+void MxHextileImageNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_hextile(compiler, this, false);
+}
+void MxHextileNormalMapNode::compile(SVMCompiler &compiler)
+{
+  mx_compile_hextile(compiler, this, true);
+}
+
+void MxHextileImageNode::compile(OSLCompiler & /*compiler*/) {}
+void MxHextileNormalMapNode::compile(OSLCompiler & /*compiler*/) {}
 
 /* The MaterialX procedurals have no OSL implementation in this fork. */
 void MxNoise2DNode::compile(OSLCompiler & /*compiler*/) {}
