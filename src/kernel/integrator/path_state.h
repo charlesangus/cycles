@@ -288,6 +288,14 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
     if (transparent_bounce <= kernel_data.integrator.transparent_min_bounce) {
       return 1.0f;
     }
+#ifdef __DEEP_OUTPUT__
+    /* A camera path ended here, before the surface it hit is shaded, would take its deep stop
+     * with it (it gave back its stops at the surfaces it passed through), and the deep samples
+     * would no longer flatten to the colour. */
+    if (kernel_data.film.use_deep_output && INTEGRATOR_STATE(state, path, bounce) == 0) {
+      return 1.0f;
+    }
+#endif
   }
   else {
     const int bounce = INTEGRATOR_STATE(state, path, bounce);
