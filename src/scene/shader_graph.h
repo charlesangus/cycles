@@ -388,15 +388,15 @@ class ShaderGraph : public NodeOwner {
     this->add_node(std::move(shader_node));
     return shader_node_ptr;
   }
+  void find_dependencies(ShaderNodeSet &dependencies, ShaderInput *input);
+  void copy_nodes(ShaderNodeSet &nodes, ShaderNodeMap &nnodemap);
 
  protected:
   using NodePair = pair<ShaderNode *const, ShaderNode *>;
 
   void add_node(unique_ptr<ShaderNode> &&node);
 
-  void find_dependencies(ShaderNodeSet &dependencies, ShaderInput *input);
   void clear_nodes();
-  void copy_nodes(ShaderNodeSet &nodes, ShaderNodeMap &nnodemap);
 
   void break_cycles(ShaderNode *node, vector<bool> &visited, vector<bool> &on_stack);
   void bump_from_displacement(bool use_object_space);
