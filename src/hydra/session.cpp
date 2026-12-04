@@ -11,6 +11,7 @@
 // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
 // overload taking a 'Node *', rather than the one taking a 'bool'
 #include "scene/background.h"
+#include "scene/film.h"
 #include "scene/light.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
@@ -275,7 +276,14 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
 
   std::vector<ustring> primvarAovs;
   bool uvPass = false;
+  bool deep = false;
+  bool color = false;
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+    if (aovBinding.aovName == HdCyclesDeepAovToken()) {
+      deep = true;
+      continue;
+    }
+    color = color || aovBinding.aovName == HdAovTokens->color;
     const HdCyclesAovPass aovPass = HdCyclesPassForAov(aovBinding.aovName);
     if (aovPass.type == PASS_NONE) {
       TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
@@ -303,6 +311,16 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     pass->set_name(ustring(aovBinding.aovName.GetString()));
     pass->set_lightgroup(aovPass.lightgroup);
   }
+
+  /* The deep samples are resolved against the beauty alpha (DeepOutputDriver::set_beauty_buffer),
+   * read back by name from the final tile. */
+  if (deep && !color) {
+    Pass *pass = scene->create_node<Pass>();
+    pass->set_type(PASS_COMBINED);
+    pass->set_mode(PassMode::NOISY);
+    pass->set_name(ustring(HdAovTokens->color.GetString()));
+  }
+  scene->film->set_use_deep_output(deep);
 
   const bool changed = primvarAovs != _primvarAovs || uvPass != _uvPass;
   _primvarAovs = std::move(primvarAovs);

@@ -8,6 +8,8 @@
 
 set(INC
   ..
+  # Natron's HydraDeepBuffer.h, vendored unchanged, includes "Global/Macros.h"
+  natron
 )
 set(INC_SYS
 )
@@ -34,6 +36,8 @@ set(SRC_HD_CYCLES_HEADERS
   light.h
   material.h
   mesh.h
+  natron/Global/Macros.h
+  natron/HydraDeepBuffer.h
   node_util.h
   output_driver.h
   pointcloud.h

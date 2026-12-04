@@ -20,6 +20,15 @@
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
+/* The AOV that turns deep output on. Its render buffer holds the flattened deep image, and its
+ * GetResource() the per-pixel samples, a Natron::HydraDeepBuffer (natron/HydraDeepBuffer.h), once
+ * the render has converged. */
+inline const PXR_NS::TfToken &HdCyclesDeepAovToken()
+{
+  static const PXR_NS::TfToken token("cycles:deep");
+  return token;
+}
+
 struct SceneLock {
   SceneLock(const PXR_NS::HdRenderParam *renderParam);
   ~SceneLock();

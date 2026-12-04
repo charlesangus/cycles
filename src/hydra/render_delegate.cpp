@@ -148,11 +148,9 @@ bool IsSettingSocket(const std::string_view nodeName, const SocketType &socket)
     default:
       break;
   }
-  // Deep output writes through buffers only a deep output driver provides, which the delegate
-  // does not install
-  if (nodeName == "film" &&
-      (socket.name == "use_deep_output" || socket.name.string().rfind("deep_", 0) == 0))
-  {
+  // Deep output is switched on by binding the cycles:deep AOV, the only way its samples reach the
+  // caller; deep_max_samples, deep_merge_threshold and deep_peel stay settings
+  if (nodeName == "film" && socket.name == "use_deep_output") {
     return false;
   }
   return true;
@@ -479,6 +477,9 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   }
   if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
+  }
+  if (name == HdCyclesDeepAovToken()) {
+    return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
   }
 
   switch (HdCyclesPassForAov(name).channels) {

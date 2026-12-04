@@ -139,6 +139,11 @@ void PathTrace::reset(const BufferParams &full_params,
   render_state_.has_denoised_result = false;
   render_state_.tile_written = false;
 
+  /* The kernel adds every path into the deep samples it finds, so a new render starts empty. */
+  if (reset_rendering && deep_output_driver_ && deep_output_driver_->is_enabled()) {
+    deep_output_driver_->clear_device_buffers();
+  }
+
   did_draw_after_reset_ = false;
 }
 
@@ -865,8 +870,26 @@ void PathTrace::rebalance(const RenderWork &render_work)
 
 void PathTrace::sync_deep_output_buffers()
 {
-  if (!deep_output_driver_ || !deep_output_driver_->is_enabled()) {
+  /* Film use_deep_output alone switches deep output on: the driver is created and sized here, on
+   * the render thread, since the kernel may be reading its buffers whenever the host thread could
+   * otherwise reach it. */
+  const KernelFilm &kfilm = device_scene_->data.film;
+  if (!kfilm.use_deep_output) {
+    if (deep_output_driver_ && deep_output_driver_->is_enabled()) {
+      deep_output_driver_->set_enabled(false);
+    }
     return;
+  }
+  if (!deep_output_driver_) {
+    deep_output_driver_ = make_unique<DeepOutputDriver>(device_);
+  }
+  const int max_samples = max(kfilm.deep_max_samples, 1);
+  if (!deep_output_driver_->is_enabled() || deep_output_driver_->get_width() != full_params_.width ||
+      deep_output_driver_->get_height() != full_params_.height ||
+      deep_output_driver_->get_max_samples_per_pixel() != max_samples)
+  {
+    deep_output_driver_->set_enabled(true);
+    deep_output_driver_->reset(full_params_.width, full_params_.height, max_samples);
   }
 
   vector<DeepOutputDriver::SliceParams> slices;
