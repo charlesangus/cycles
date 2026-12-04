@@ -1530,6 +1530,191 @@ void WhiteNoiseTextureNode::compile(OSLCompiler &compiler)
   compiler.add(this, "node_white_noise_texture");
 }
 
+/* MaterialX procedurals */
+
+static NodeEnum &mx_output_type_enum()
+{
+  static NodeEnum output_type_enum;
+  if (output_type_enum.empty()) {
+    output_type_enum.insert("float", NODE_MX_OUT_FLOAT);
+    output_type_enum.insert("vector2", NODE_MX_OUT_VECTOR2);
+    output_type_enum.insert("vector3", NODE_MX_OUT_VECTOR3);
+    output_type_enum.insert("vector4", NODE_MX_OUT_VECTOR4);
+  }
+  return output_type_enum;
+}
+
+static void mx_define_outputs(NodeType *type)
+{
+  type->register_output(ustring("value"), ustring("Value"), SocketType::FLOAT);
+  type->register_output(ustring("vector"), ustring("Vector"), SocketType::VECTOR);
+  type->register_output(ustring("w"), ustring("W"), SocketType::FLOAT);
+}
+
+#define MX_DEFINE_AMPLITUDE_SOCKETS() \
+  SOCKET_IN_VECTOR(amplitude, "Amplitude", one_float3()); \
+  SOCKET_IN_FLOAT(amplitude_w, "Amplitude W", 1.0f);
+
+#define MX_DEFINE_FRACTAL_SOCKETS() \
+  SOCKET_IN_INT(octaves, "Octaves", 3); \
+  SOCKET_IN_FLOAT(lacunarity, "Lacunarity", 2.0f); \
+  SOCKET_IN_FLOAT(diminish, "Diminish", 0.5f);
+
+/* The texcoord default is UV0 and the position default is the world position; MaterialX's
+ * default geomprop is Pobject, so callers wanting that connect the object space coordinate. */
+
+NODE_DEFINE(MxNoise2DNode)
+{
+  NodeType *type = NodeType::add("mx_noise2d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_output_type_enum(), NODE_MX_OUT_FLOAT);
+  MX_DEFINE_AMPLITUDE_SOCKETS()
+  SOCKET_IN_FLOAT(pivot, "Pivot", 0.0f);
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+NODE_DEFINE(MxNoise3DNode)
+{
+  NodeType *type = NodeType::add("mx_noise3d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_output_type_enum(), NODE_MX_OUT_FLOAT);
+  MX_DEFINE_AMPLITUDE_SOCKETS()
+  SOCKET_IN_FLOAT(pivot, "Pivot", 0.0f);
+  SOCKET_IN_POINT(position, "Position", zero_float3(), SocketType::LINK_POSITION);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+NODE_DEFINE(MxFractal2DNode)
+{
+  NodeType *type = NodeType::add("mx_fractal2d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_output_type_enum(), NODE_MX_OUT_FLOAT);
+  MX_DEFINE_AMPLITUDE_SOCKETS()
+  MX_DEFINE_FRACTAL_SOCKETS()
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+NODE_DEFINE(MxFractal3DNode)
+{
+  NodeType *type = NodeType::add("mx_fractal3d", create, NodeType::SHADER);
+
+  SOCKET_ENUM(output_type, "Output Type", mx_output_type_enum(), NODE_MX_OUT_FLOAT);
+  MX_DEFINE_AMPLITUDE_SOCKETS()
+  MX_DEFINE_FRACTAL_SOCKETS()
+  SOCKET_IN_POINT(position, "Position", zero_float3(), SocketType::LINK_POSITION);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+NODE_DEFINE(MxCellNoise2DNode)
+{
+  NodeType *type = NodeType::add("mx_cellnoise2d", create, NodeType::SHADER);
+
+  SOCKET_IN_POINT(texcoord, "Texcoord", zero_float3(), SocketType::LINK_TEXTURE_UV);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+NODE_DEFINE(MxCellNoise3DNode)
+{
+  NodeType *type = NodeType::add("mx_cellnoise3d", create, NodeType::SHADER);
+
+  SOCKET_IN_POINT(position, "Position", zero_float3(), SocketType::LINK_POSITION);
+  mx_define_outputs(type);
+
+  return type;
+}
+
+MxNoise2DNode::MxNoise2DNode() : MxProceduralNode(get_node_type()) {}
+MxNoise3DNode::MxNoise3DNode() : MxProceduralNode(get_node_type()) {}
+MxFractal2DNode::MxFractal2DNode() : MxProceduralNode(get_node_type()) {}
+MxFractal3DNode::MxFractal3DNode() : MxProceduralNode(get_node_type()) {}
+MxCellNoise2DNode::MxCellNoise2DNode() : MxProceduralNode(get_node_type()) {}
+MxCellNoise3DNode::MxCellNoise3DNode() : MxProceduralNode(get_node_type()) {}
+
+static void mx_compile(SVMCompiler &compiler,
+                       ShaderNode *node,
+                       const NodeMxFunction function,
+                       const int dimensions,
+                       const int output_type)
+{
+  const bool has_amplitude = (function != NODE_MX_CELLNOISE);
+  const bool has_pivot = (function == NODE_MX_NOISE);
+  const bool has_fractal = (function == NODE_MX_FRACTAL);
+
+  SVMNodeMxNoise data = {};
+  data.function = function;
+  data.dimensions = uint(dimensions);
+  data.output_type = NodeMxOutputType(output_type);
+  data.coord = compiler.input_float3(dimensions == 2 ? "Texcoord" : "Position");
+  if (has_amplitude) {
+    data.amplitude = compiler.input_float3("Amplitude");
+    data.amplitude_w = compiler.input_float("Amplitude W");
+  }
+  else {
+    data.amplitude = {{__float_as_uint(1.0f)}, {__float_as_uint(1.0f)}, {__float_as_uint(1.0f)}};
+    data.amplitude_w = {__float_as_uint(1.0f)};
+  }
+  data.pivot = has_pivot ? compiler.input_float("Pivot") : SVMInputFloat{__float_as_uint(0.0f)};
+  if (has_fractal) {
+    data.octaves = compiler.input_int("Octaves");
+    data.lacunarity = compiler.input_float("Lacunarity");
+    data.diminish = compiler.input_float("Diminish");
+  }
+  else {
+    data.octaves = {0, SVM_STACK_INVALID, {}};
+    data.lacunarity = {__float_as_uint(1.0f)};
+    data.diminish = {__float_as_uint(1.0f)};
+  }
+  data.value_offset = compiler.output("Value");
+  data.vector_offset = compiler.output("Vector");
+  data.w_offset = compiler.output("W");
+  compiler.add_node(node, NODE_MX_NOISE, data);
+}
+
+void MxNoise2DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_NOISE, 2, output_type);
+}
+void MxNoise3DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_NOISE, 3, output_type);
+}
+void MxFractal2DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_FRACTAL, 2, output_type);
+}
+void MxFractal3DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_FRACTAL, 3, output_type);
+}
+void MxCellNoise2DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_CELLNOISE, 2, NODE_MX_OUT_FLOAT);
+}
+void MxCellNoise3DNode::compile(SVMCompiler &compiler)
+{
+  mx_compile(compiler, this, NODE_MX_CELLNOISE, 3, NODE_MX_OUT_FLOAT);
+}
+
+/* The MaterialX procedurals have no OSL implementation in this fork. */
+void MxNoise2DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxNoise3DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxFractal2DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxFractal3DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxCellNoise2DNode::compile(OSLCompiler & /*compiler*/) {}
+void MxCellNoise3DNode::compile(OSLCompiler & /*compiler*/) {}
+
 /* Wave Texture */
 
 NODE_DEFINE(WaveTextureNode)

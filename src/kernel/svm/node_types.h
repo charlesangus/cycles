@@ -715,6 +715,26 @@ struct SVMNodeTexWhiteNoise {
 static_assert(alignof(SVMNodeTexWhiteNoise) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexWhiteNoise) % sizeof(uint) == 0);
 
+/* NODE_MX_NOISE */
+struct SVMNodeMxNoise {
+  NodeMxFunction function;
+  uint dimensions;
+  NodeMxOutputType output_type;
+  SVMInputFloat3 coord;
+  SVMInputFloat3 amplitude;
+  SVMInputFloat amplitude_w;
+  SVMInputFloat pivot;
+  SVMInputInt octaves;
+  SVMInputFloat lacunarity;
+  SVMInputFloat diminish;
+  SVMStackOffset value_offset;
+  SVMStackOffset vector_offset;
+  SVMStackOffset w_offset;
+  uint8_t _pad[1];
+};
+static_assert(alignof(SVMNodeMxNoise) <= alignof(uint));
+static_assert(sizeof(SVMNodeMxNoise) % sizeof(uint) == 0);
+
 /* NODE_TEX_GRADIENT */
 struct SVMNodeTexGradient {
   NodeGradientType gradient_type;

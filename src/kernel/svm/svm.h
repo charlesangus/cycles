@@ -60,6 +60,7 @@
 #include "kernel/svm/mapping.h"
 #include "kernel/svm/math.h"
 #include "kernel/svm/mix.h"
+#include "kernel/svm/mx_procedural.h"
 #include "kernel/svm/noisetex.h"
 #include "kernel/svm/normal.h"
 #include "kernel/svm/radial_tiling.h"
@@ -474,6 +475,9 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       break;
       SVM_CASE(NODE_TEX_BRICK)
       svm_node_tex_brick(stack, svm_node_get<SVMNodeTexBrick>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MX_NOISE)
+      svm_node_mx_noise(stack, svm_node_get<SVMNodeMxNoise>(kg, &offset));
       break;
       SVM_CASE(NODE_TEX_WHITE_NOISE)
       svm_node_tex_white_noise(stack, svm_node_get<SVMNodeTexWhiteNoise>(kg, &offset));

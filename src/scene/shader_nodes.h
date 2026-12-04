@@ -410,6 +410,56 @@ class WhiteNoiseTextureNode : public ShaderNode {
   NODE_SOCKET_API(float, w)
 };
 
+/* MaterialX procedurals: noise2d/3d, fractal2d/3d, cellnoise2d/3d. The sockets are named after
+ * the MaterialX inputs. One node type serves every MaterialX output type through output_type
+ * (color3 is vector3, color4 is vector4). The result is exposed as value (first channel),
+ * vector (first three channels) and w (fourth channel). */
+
+class MxProceduralNode : public ShaderNode {
+ public:
+  MxProceduralNode(const NodeType *node_type) : ShaderNode(node_type) {}
+
+  NODE_SOCKET_API(int, output_type)
+  NODE_SOCKET_API(float3, amplitude)
+  NODE_SOCKET_API(float, amplitude_w)
+  NODE_SOCKET_API(float, pivot)
+  NODE_SOCKET_API(int, octaves)
+  NODE_SOCKET_API(float, lacunarity)
+  NODE_SOCKET_API(float, diminish)
+  NODE_SOCKET_API(float3, texcoord)
+  NODE_SOCKET_API(float3, position)
+};
+
+class MxNoise2DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxNoise2DNode)
+};
+
+class MxNoise3DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxNoise3DNode)
+};
+
+class MxFractal2DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxFractal2DNode)
+};
+
+class MxFractal3DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxFractal3DNode)
+};
+
+class MxCellNoise2DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxCellNoise2DNode)
+};
+
+class MxCellNoise3DNode : public MxProceduralNode {
+ public:
+  SHADER_NODE_CLASS(MxCellNoise3DNode)
+};
+
 class MappingNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(MappingNode)
