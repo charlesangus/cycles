@@ -129,7 +129,7 @@ NODE_DEFINE(Film)
                  true);
   /* Deep EXR output. */
   SOCKET_BOOLEAN(use_deep_output, "Use Deep Output", false);
-  SOCKET_INT(deep_max_samples, "Deep Max Samples", 64);
+  SOCKET_INT(deep_max_samples, "Deep Max Samples", 16);
   SOCKET_INT(deep_peel, "Deep Peel", 0);
   SOCKET_FLOAT(deep_merge_threshold, "Deep Merge Threshold", 0.001f);
 

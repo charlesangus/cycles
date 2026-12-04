@@ -114,6 +114,13 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
     return;
   }
 
+  /* A string resource tells the host why there are no samples. */
+  if (!deep->get_failure().empty()) {
+    renderBuffer->SetResource(
+        VtValue("Cycles could not render deep samples: " + deep->get_failure()));
+    return;
+  }
+
   const size_t numPixels = size_t(width) * size_t(height);
   std::vector<float> beauty(numPixels * 4);
   if (tile.get_pass_pixels(HdAovTokens->color.GetString(), 4, beauty.data())) {
@@ -122,7 +129,7 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
   const std::unique_ptr<std::vector<std::vector<blender::DeepSample>>> samples(
       deep->get_processed_deep_data());
   if (!samples || samples->size() != numPixels) {
-    TF_RUNTIME_ERROR("Deep output produced no samples");
+    renderBuffer->SetResource(VtValue(std::string("Cycles produced no deep samples")));
     return;
   }
 

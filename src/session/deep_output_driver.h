@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -109,6 +110,19 @@ class DeepOutputDriver {
   void sync_device_buffers(const vector<SliceParams> &slices);
   void update_device_kernel_data(const KernelData &base_data);
 
+  /* Why the buffers of this reset could not be allocated (the render then goes on without deep
+   * samples); empty when they were. */
+  const std::string &get_failure() const
+  {
+    return failure_;
+  }
+
+  /* Bytes the kernel's deep buffers take on all devices. */
+  uint64_t get_allocated_bytes() const
+  {
+    return allocated_bytes_;
+  }
+
  private:
   bool enabled_ = false;
   float merge_threshold_ = 0.001f;
@@ -118,6 +132,8 @@ class DeepOutputDriver {
   int max_samples_per_pixel_ = 0;
   int compression_ = 1; /* ZIPS by default */
   bool use_half_float_ = false;
+  std::string failure_;
+  std::atomic<uint64_t> allocated_bytes_ = 0;
 
   struct DeepBufferSlice {
     Device *device = nullptr;
@@ -171,9 +187,9 @@ class DeepOutputDriver {
   bool build_device_estimates(const vector<SliceParams> &slices,
                               int max_samples,
                               vector<DeviceEstimate> &estimates) const;
-  bool check_device_memory(const vector<DeviceEstimate> &estimates) const;
+  bool check_device_memory(const vector<DeviceEstimate> &estimates, std::string &failure) const;
   vector<DeepBufferSnapshot> snapshot_device_buffers();
-  void init_device_buffers(const vector<SliceParams> &slices, int max_samples);
+  void init_device_buffers(const vector<SliceParams> &slices, int max_samples, bool allocate);
   void restore_snapshots(const vector<DeepBufferSnapshot> &snapshots);
   void init_processed_cache();
   void merge_slice_into_cache(const DeepBufferSlice &slice,

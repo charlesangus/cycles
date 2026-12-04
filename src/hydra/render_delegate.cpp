@@ -23,6 +23,7 @@
 #include "scene/background.h"
 #include "scene/film.h"
 #include "scene/scene.h"
+#include "session/deep_output_driver.h"
 #include "session/session.h"
 
 #include <pxr/base/tf/getenv.h>
@@ -439,6 +440,9 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
   std::string status;
   std::string substatus;
   progress.get_status(status, substatus);
+
+  const DeepOutputDriver *const deep = _renderParam->session->get_deep_output_driver();
+  const uint64_t deepBytes = deep ? deep->get_allocated_bytes() : 0;
   if (!substatus.empty()) {
     status += " | " + substatus;
   }
@@ -455,7 +459,8 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"resetsRequested", VtValue(_renderParam->session->get_reset_requests())},
           {"resetsWritten", VtValue(_renderParam->resetsWritten.load())},
           {"resetsConverged", VtValue(_renderParam->resetsConverged.load())},
-          {"aovNames", VtValue(HdCyclesAovNames())}};
+          {"aovNames", VtValue(HdCyclesAovNames())},
+          {"deepBytes", VtValue(deepBytes)}};
 }
 
 HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) const

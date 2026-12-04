@@ -58,8 +58,9 @@ class DeepRenderBuffers {
   explicit DeepRenderBuffers(Device *device);
   ~DeepRenderBuffers();
 
-  /* Reset buffers for new render. */
-  void reset(int width, int height, int max_samples);
+  /* Reset buffers for new render. False, with nothing allocated, when the host or the device has
+   * no room for them. */
+  bool reset(int width, int height, int max_samples);
 
   /* Clear all sample data. */
   void zero();
@@ -170,7 +171,7 @@ class DeepRenderBuffers {
   int height_ = 0;
 
   /* Configuration from scene settings. */
-  int max_samples_per_pixel_ = 64;
+  int max_samples_per_pixel_ = 16;
   float depth_merge_threshold_ = 0.01f;
   float alpha_merge_threshold_ = 0.01f;
 

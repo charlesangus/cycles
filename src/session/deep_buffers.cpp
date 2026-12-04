@@ -9,6 +9,8 @@
 #include "util/algorithm.h"
 #include "util/log.h"
 
+#include <new>
+
 namespace blender::imbuf::deep_merge {
 
 template<> struct DeepSampleTraits<ccl::DeepSampleData> {
@@ -93,33 +95,43 @@ DeepRenderBuffers::~DeepRenderBuffers()
   sample_data_.free();
 }
 
-void DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples)
+bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples)
 {
   width_ = new_width;
   height_ = new_height;
   max_samples_per_pixel_ = new_max_samples;
 
   const size_t num_pixels = static_cast<size_t>(width_) * height_;
-
-  /* Allocate sample counts (one per pixel). */
-  sample_counts_.alloc(num_pixels);
-
-  /* Allocate sample data with worst-case size:
-   * Every pixel could have max_samples_per_pixel samples.
-   * This is memory intensive but simplifies GPU access patterns. */
   const size_t max_total_samples = num_pixels * max_samples_per_pixel_;
-  sample_data_.alloc(max_total_samples);
 
-  /* Initialize to zero. */
-  zero();
+  /* Every pixel gets max_samples_per_pixel slots: the kernel claims them without a host pass. */
+  bool allocated = true;
+  try {
+    sample_counts_.alloc(num_pixels);
+    sample_data_.alloc(max_total_samples);
+    zero();
+  }
+  catch (const std::bad_alloc &) {
+    allocated = false;
+  }
+  allocated = allocated && sample_counts_.device_pointer != 0 && sample_data_.device_pointer != 0;
+  if (!allocated) {
+    sample_counts_.free();
+    sample_data_.free();
+    width_ = 0;
+    height_ = 0;
+    d_sample_counts_ = 0;
+    d_sample_data_ = 0;
+    return false;
+  }
 
-  /* Cache device pointers for kernel access immediately after allocation. */
   d_sample_counts_ = sample_counts_.device_pointer;
   d_sample_data_ = sample_data_.device_pointer;
 
   LOG_DEBUG << "Deep buffers allocated: " << width_ << "x" << height_ << " with max "
             << max_samples_per_pixel_ << " samples/pixel ("
             << (max_total_samples * sizeof(DeepSampleData)) / (1024 * 1024) << " MB)";
+  return true;
 }
 
 void DeepRenderBuffers::zero()

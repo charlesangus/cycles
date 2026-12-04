@@ -42,6 +42,8 @@ void DeepOutputDriver::reset(int width, int height, int max_samples_per_pixel)
   beauty_buffer_.clear();
   use_beauty_buffer_ = false;
   device_buffers_.clear();
+  failure_.clear();
+  allocated_bytes_ = 0;
 }
 
 void DeepOutputDriver::clear_device_buffers()
@@ -135,7 +137,6 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
 
     size_t bytes = 0;
     if (!compute_deep_bytes(slice.width, slice.height, max_samples, bytes)) {
-      slice.device->set_error("Deep EXR buffer size overflow (dimensions too large)");
       return false;
     }
 
@@ -143,7 +144,6 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
     for (DeviceEstimate &estimate : estimates) {
       if (estimate.device == slice.device) {
         if (estimate.bytes > std::numeric_limits<size_t>::max() - bytes) {
-          slice.device->set_error("Deep EXR buffer size overflow (device allocation)");
           return false;
         }
         estimate.bytes += bytes;
@@ -162,7 +162,8 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
   return true;
 }
 
-bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimates) const
+bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimates,
+                                           std::string &failure) const
 {
   for (const DeviceEstimate &estimate : estimates) {
     size_t total = 0;
@@ -179,11 +180,10 @@ bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimat
     if (insufficient) {
       const string required_str = string_human_readable_size(required);
       const string free_str = string_human_readable_size(free);
-      estimate.device->set_error(string_printf(
-          "Deep EXR buffers require %s but only %s free on device %s",
-          required_str.c_str(),
-          free_str.c_str(),
-          estimate.device->info.description.c_str()));
+      failure = string_printf("the deep buffers need %s but only %s is free on %s",
+                              required_str.c_str(),
+                              free_str.c_str(),
+                              estimate.device->info.description.c_str());
       return false;
     }
   }
@@ -235,10 +235,13 @@ vector<DeepOutputDriver::DeepBufferSnapshot> DeepOutputDriver::snapshot_device_b
   return snapshots;
 }
 
-void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices, int max_samples)
+void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices,
+                                           const int max_samples,
+                                           const bool allocate)
 {
   device_buffers_.clear();
   device_buffers_.reserve(slices.size());
+  allocated_bytes_ = 0;
 
   for (const SliceParams &slice : slices) {
     DeepBufferSlice entry;
@@ -252,9 +255,23 @@ void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices, in
     entry.window_width = slice.window_width;
     entry.window_height = slice.window_height;
 
-    if (slice.device && slice.width > 0 && slice.height > 0) {
+    if (allocate && slice.device && slice.width > 0 && slice.height > 0) {
       entry.buffers = make_unique<DeepRenderBuffers>(slice.device);
-      entry.buffers->reset(slice.width, slice.height, max_samples);
+      if (!entry.buffers->reset(slice.width, slice.height, max_samples)) {
+        failure_ = string_printf(
+            "the deep buffers of %dx%d pixels with %d working samples do not fit "
+            "in the memory of %s",
+            slice.width,
+            slice.height,
+            max_samples,
+            slice.device->info.description.c_str());
+        init_device_buffers(slices, max_samples, false);
+        return;
+      }
+      size_t bytes = 0;
+      if (compute_deep_bytes(slice.width, slice.height, max_samples, bytes)) {
+        allocated_bytes_ += bytes;
+      }
     }
 
     device_buffers_.push_back(std::move(entry));
@@ -368,21 +385,38 @@ void DeepOutputDriver::sync_device_buffers(const vector<SliceParams> &slices)
     return;
   }
 
+  processed_cache_.reset();
+  deep_buffers_processed_ = false;
+
+  /* A failure holds until the next reset: buffers that appear partway through a render would
+   * miss its first samples. The slices stay, without buffers, so the kernel is told there are
+   * none. */
   const int max_samples = max(max_samples_per_pixel_, 1);
-  vector<DeviceEstimate> estimates;
-  if (!build_device_estimates(slices, max_samples, estimates)) {
+  if (!failure_.empty()) {
+    init_device_buffers(slices, max_samples, false);
     return;
   }
-  if (!check_device_memory(estimates)) {
+  vector<DeviceEstimate> estimates;
+  if (!build_device_estimates(slices, max_samples, estimates)) {
+    failure_ = string_printf(
+        "the deep buffers of a %dx%d image with %d working samples are too "
+        "large to address",
+        width_,
+        height_,
+        max_samples);
+    init_device_buffers(slices, max_samples, false);
+    return;
+  }
+  if (!check_device_memory(estimates, failure_)) {
+    init_device_buffers(slices, max_samples, false);
     return;
   }
 
   vector<DeepBufferSnapshot> snapshots = snapshot_device_buffers();
-  init_device_buffers(slices, max_samples);
-  restore_snapshots(snapshots);
-
-  processed_cache_.reset();
-  deep_buffers_processed_ = false;
+  init_device_buffers(slices, max_samples, true);
+  if (failure_.empty()) {
+    restore_snapshots(snapshots);
+  }
 }
 
 void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
@@ -392,7 +426,7 @@ void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
   }
 
   for (const DeepBufferSlice &slice : device_buffers_) {
-    if (!slice.device || !slice.buffers) {
+    if (!slice.device) {
       continue;
     }
 
@@ -400,8 +434,10 @@ void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
     data.film.deep_width = slice.width;
     data.film.deep_height = slice.height;
     data.film.deep_max_samples = max_samples_per_pixel_;
-    data.film.deep_samples_ptr = slice.buffers->get_sample_data_device_ptr();
-    data.film.deep_sample_counts_ptr = slice.buffers->get_sample_counts_device_ptr();
+    data.film.deep_samples_ptr = slice.buffers ? slice.buffers->get_sample_data_device_ptr() : 0;
+    data.film.deep_sample_counts_ptr = slice.buffers ?
+                                           slice.buffers->get_sample_counts_device_ptr() :
+                                           0;
 
     slice.device->const_copy_to("data", &data, sizeof(data));
   }
