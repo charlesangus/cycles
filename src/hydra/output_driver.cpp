@@ -171,18 +171,7 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
   result.channelNames = {"Z", "ZBack", "A", "R", "G", "B"};
   result.samples = std::move(handed);
 
-  /* Map() gives nothing while a resource is set, so the flat pixels go in first. */
-  renderBuffer->SetResource(VtValue());
-  if (renderBuffer->GetFormat() == HdFormatFloat32Vec4) {
-    auto *const data = static_cast<float *>(renderBuffer->Map());
-    if (data && renderBuffer->GetWidth() == unsigned(width) &&
-        renderBuffer->GetHeight() == unsigned(height) &&
-        renderBuffer->GetFormat() == HdFormatFloat32Vec4)
-    {
-      std::copy(flat.begin(), flat.end(), data);
-    }
-    renderBuffer->Unmap();
-  }
+  renderBuffer->WritePixels(flat.data(), GfVec2i(0, 0), GfVec2i(width, height), 4);
   renderBuffer->SetResource(VtValue(std::move(result)));
 }
 

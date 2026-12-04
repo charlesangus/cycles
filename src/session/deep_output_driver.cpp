@@ -12,14 +12,13 @@
 #include "util/path.h"
 #include "util/string.h"
 
+#include <algorithm>
 #include <limits>
 
 CCL_NAMESPACE_BEGIN
 
 namespace {
 constexpr float deep_alpha_epsilon = 1e-6f;
-constexpr float deep_alpha_linear_fallback = 1e-3f;
-constexpr float deep_alpha_log_min_transparency = 1e-5f;
 /* Avoid precision loss near full opacity. */
 constexpr size_t deep_memory_headroom_bytes = 32 * 1024 * 1024ULL;
 }  // namespace
@@ -648,85 +647,16 @@ void DeepOutputDriver::get_beauty_pixel(size_t global_idx,
   }
 }
 
-void DeepOutputDriver::compute_scaled_alphas(const DeepSampleData *sample_data,
-                                             int offset,
-                                             int count,
-                                             float beauty_a,
-                                             vector<float> &scaled_alphas,
-                                             float &beauty_r,
-                                             float &beauty_g,
-                                             float &beauty_b)
-{
-  const float target_alpha = clamp(beauty_a, 0.0f, 1.0f);
-  float deep_alpha = 0.0f;
-
-  scaled_alphas.resize(count);
-  for (int s = 0; s < count; s++) {
-    float a = sample_data[offset + s].a;
-    a = clamp(a, 0.0f, 1.0f);
-    scaled_alphas[s] = a;
-    deep_alpha = deep_alpha + a * (1.0f - deep_alpha);
-  }
-
-  if (fabsf(deep_alpha - target_alpha) > deep_alpha_epsilon) {
-    const float target_transparency = 1.0f - target_alpha;
-    const float deep_transparency = 1.0f - deep_alpha;
-    if (target_alpha <= 0.0f) {
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), 0.0f);
-    }
-    else if (target_alpha >= 1.0f) {
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), 1.0f);
-    }
-    else if (deep_alpha < deep_alpha_linear_fallback ||
-             target_alpha < deep_alpha_linear_fallback)
-    {
-      if (deep_alpha > deep_alpha_epsilon) {
-        const float scale = target_alpha / deep_alpha;
-        for (float &a : scaled_alphas) {
-          a = clamp(a * scale, 0.0f, 1.0f);
-        }
-      }
-      else {
-        const float alpha_per = 1.0f - powf(target_transparency, 1.0f / float(count));
-        std::fill(scaled_alphas.begin(), scaled_alphas.end(), clamp(alpha_per, 0.0f, 1.0f));
-      }
-    }
-    else if (deep_transparency > deep_alpha_log_min_transparency &&
-             deep_transparency < 1.0f &&
-             target_transparency > 0.0f)
-    {
-      const float k = logf(target_transparency) / logf(deep_transparency);
-      for (float &a : scaled_alphas) {
-        const float t = 1.0f - a;
-        const float t_scaled = powf(t, k);
-        a = clamp(1.0f - t_scaled, 0.0f, 1.0f);
-      }
-    }
-    else {
-      const float alpha_per = 1.0f - powf(target_transparency, 1.0f / float(count));
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), clamp(alpha_per, 0.0f, 1.0f));
-    }
-  }
-
-  if (beauty_a > deep_alpha_epsilon) {
-    const float inv_alpha = 1.0f / beauty_a;
-    beauty_r *= inv_alpha;
-    beauty_g *= inv_alpha;
-    beauty_b *= inv_alpha;
-  }
-  else {
-    beauty_r = 0.0f;
-    beauty_g = 0.0f;
-    beauty_b = 0.0f;
-  }
-}
-
 void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
                                               int count,
                                               const DeepSampleData *sample_data,
                                               int offset)
 {
-  (*processed_cache_)[global_idx].resize(count);
+  std::vector<blender::DeepSample> &out = (*processed_cache_)[global_idx];
+  out.resize(count);
+  if (count <= 0) {
+    return;
+  }
 
   float beauty_r = 0.0f;
   float beauty_g = 0.0f;
@@ -734,81 +664,41 @@ void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
   float beauty_a = -1.0f;
   get_beauty_pixel(global_idx, beauty_r, beauty_g, beauty_b, beauty_a);
 
-  /* Samples carrying their own light (count > 0, kernel/film/deep_write.h). Sorted front to back,
-   * group i holds stop_i paths that ended there and the light L_i they gathered. With N paths
-   * through the pixel (sum of stops over the coverage, the beauty alpha), reach_i = N minus the
-   * stops in front, and
-   *   alpha_i = stop_i / reach_i,   colour_i = L_i / reach_i   (premultiplied, unoccluded)
-   * so flattening gives back the beauty: group i shows L_i / N. */
-  bool credited = count > 0;
-  double stops = 0.0, light = 0.0, paths = 0.0;
-  for (int s = 0; s < count && credited; s++) {
-    const DeepSampleData &src = sample_data[offset + s];
-    credited = src.count > 0.0f;
-    stops += src.stop;
-    light += fabsf(src.r) + fabsf(src.g) + fabsf(src.b);
-    paths += src.count;
+  /* Sorted front to back, sample i holds the light L_i of the stop_i paths that ended there (its
+   * own sum and weight, kernel/film/deep_write.h). Its colour is L_i / stop_i, unpremultiplied,
+   * whatever lies in front of it. Of the N paths through the pixel, reach_i = N minus the stops in
+   * front got to it, so
+   *   alpha_i = stop_i / reach_i,   premultiplied colour_i = L_i / reach_i
+   * and flattening gives sum(L_i) / N, the colour pass. N comes from the colour pass's alpha
+   * (stops / N), as paths that hit nothing leave no sample. */
+  double stops = 0.0, paths = 0.0;
+  for (int s = 0; s < count; s++) {
+    stops += sample_data[offset + s].stop;
+    paths += sample_data[offset + s].count;
   }
-  if (credited) {
-    double N = stops;
-    if (use_beauty_buffer_ && beauty_a > deep_alpha_epsilon && beauty_a < 1.0f) {
-      N = stops / beauty_a;
-    }
-    if (N <= 0.0) {
-      N = paths;   // only pass-through samples (light without coverage)
-    }
-    double reached = 0.0;
-    for (int s = 0; s < count; s++) {
-      const DeepSampleData &src = sample_data[offset + s];
-      blender::DeepSample &dst = (*processed_cache_)[global_idx][s];
-      double reach = N - reached;
-      if (reach < 1e-6 * N) {
-        reach = std::max((double)src.stop, 1e-6 * N);
-      }
-      dst.a = (float)std::max(0.0, std::min(1.0, src.stop / reach));
-      dst.r = (float)(src.r / reach);
-      dst.g = (float)(src.g / reach);
-      dst.b = (float)(src.b / reach);
-      dst.z = src.z;
-      dst.z_back = src.z_back;
-      reached += src.stop;
-    }
-    (void)light;
-    return;
+  double N = stops;
+  if (use_beauty_buffer_ && beauty_a > deep_alpha_epsilon && beauty_a < 1.0f) {
+    N = stops / beauty_a;
   }
-
-  vector<float> scaled_alphas;
-  if (use_beauty_buffer_ && beauty_a >= 0.0f && count > 0) {
-    compute_scaled_alphas(
-        sample_data, offset, count, beauty_a, scaled_alphas, beauty_r, beauty_g, beauty_b);
+  if (N <= 0.0) {
+    /* Only samples paths went through, which carry light without coverage. */
+    N = std::max(paths, 1.0);
   }
-
-  /* Deep Recolor: Premultiply beauty RGB by per-sample alpha.
-   *
-   * This matches deep compositing expectations where RGB is associated with alpha. */
+  double reached = 0.0;
   for (int s = 0; s < count; s++) {
     const DeepSampleData &src = sample_data[offset + s];
-    blender::DeepSample &dst = (*processed_cache_)[global_idx][s];
-
-    /* Use raw or scaled alpha. */
-    const float sample_alpha = scaled_alphas.empty() ? src.a : scaled_alphas[s];
-
-    if (use_beauty_buffer_) {
-      dst.r = beauty_r * sample_alpha;
-      dst.g = beauty_g * sample_alpha;
-      dst.b = beauty_b * sample_alpha;
-      dst.a = sample_alpha;
+    blender::DeepSample &dst = out[s];
+    double reach = N - reached;
+    if (reach < 1e-6 * N) {
+      reach = std::max((double)src.stop, 1e-6 * N);
     }
-    else {
-      /* No beauty data available - fall back to kernel values. */
-      dst.r = src.r;
-      dst.g = src.g;
-      dst.b = src.b;
-      dst.a = sample_alpha;
-    }
-
+    dst.a = (float)std::max(0.0, std::min(1.0, src.stop / reach));
+    dst.r = (float)(src.r / reach);
+    dst.g = (float)(src.g / reach);
+    dst.b = (float)(src.b / reach);
     dst.z = src.z;
     dst.z_back = src.z_back;
+    reached += src.stop;
   }
 }
 

@@ -91,7 +91,7 @@ class DeepOutputDriver {
   /* Set the callback function for writing deep EXR files. */
   void set_write_callback(DeepExrWriteCallback callback);
 
-  /* Set beauty buffer for uniform RGB and alpha normalization.
+  /* Set the colour pass, whose alpha tells how many paths went through each pixel.
    * The buffer should contain RGBA floats, size = width * height * 4. */
   void set_beauty_buffer(const float *rgba_buffer, int width, int height);
 
@@ -173,7 +173,7 @@ class DeepOutputDriver {
 
   DeepExrWriteCallback write_callback_;
 
-  /* Beauty buffer for uniform RGB and alpha normalization. */
+  /* The colour pass (set_beauty_buffer). */
   vector<float> beauty_buffer_;
   bool use_beauty_buffer_ = false;
 
@@ -200,20 +200,8 @@ class DeepOutputDriver {
                               int count,
                               const DeepSampleData *sample_data,
                               int offset);
-  void get_beauty_pixel(size_t global_idx,
-                        float &beauty_r,
-                        float &beauty_g,
-                        float &beauty_b,
-                        float &beauty_a) const;
-  void compute_scaled_alphas(const DeepSampleData *sample_data,
-                             int offset,
-                             int count,
-                             float beauty_a,
-                             vector<float> &scaled_alphas,
-                             float &beauty_r,
-                             float &beauty_g,
-                             float &beauty_b);
-
+  void get_beauty_pixel(
+      size_t global_idx, float &beauty_r, float &beauty_g, float &beauty_b, float &beauty_a) const;
   std::vector<std::vector<blender::DeepSample>> *ensure_processed_cache();
 };
 
