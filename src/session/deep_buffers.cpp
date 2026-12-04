@@ -8,6 +8,9 @@
 #include "util/algorithm.h"
 #include "util/log.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <new>
 
 CCL_NAMESPACE_BEGIN
@@ -33,11 +36,12 @@ DeepRenderBuffers::~DeepRenderBuffers()
   sample_data_.free();
 }
 
-bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples)
+bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples, int new_stride)
 {
   width_ = new_width;
   height_ = new_height;
   max_samples_per_pixel_ = new_max_samples;
+  stride_ = new_stride;
 
   const size_t num_pixels = static_cast<size_t>(width_) * height_;
   const size_t max_total_samples = num_pixels * max_samples_per_pixel_;
@@ -46,7 +50,7 @@ bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples
   bool allocated = true;
   try {
     sample_counts_.alloc(num_pixels);
-    sample_data_.alloc(max_total_samples);
+    sample_data_.alloc(max_total_samples * stride_);
     zero();
   }
   catch (const std::bad_alloc &) {
@@ -67,8 +71,8 @@ bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples
   d_sample_data_ = sample_data_.device_pointer;
 
   LOG_DEBUG << "Deep buffers allocated: " << width_ << "x" << height_ << " with max "
-            << max_samples_per_pixel_ << " samples/pixel ("
-            << (max_total_samples * sizeof(DeepSampleData)) / (1024 * 1024) << " MB)";
+            << max_samples_per_pixel_ << " samples/pixel of " << stride_ << " floats ("
+            << (max_total_samples * stride_ * sizeof(float)) / (1024 * 1024) << " MB)";
   return true;
 }
 
@@ -104,132 +108,66 @@ void DeepRenderBuffers::copy_to_device()
   d_sample_data_ = sample_data_.device_pointer;
 }
 
-void DeepRenderBuffers::get_pixel_samples(int x, int y, vector<DeepSampleData> &out_samples) const
+void DeepRenderBuffers::get_pixel_samples(const size_t pixel_index,
+                                          vector<DeepSampleData> &out_samples) const
 {
   out_samples.clear();
-
-  if (x < 0 || x >= width_ || y < 0 || y >= height_) {
+  if (!is_allocated() || pixel_index >= static_cast<size_t>(width_) * height_) {
     return;
   }
 
-  const size_t pixel_index = static_cast<size_t>(y) * width_ + x;
-  const uint32_t num_samples = sample_counts_.data()[pixel_index];
-
-  if (num_samples == 0) {
-    return;
-  }
-
-  /* Calculate offset into sample_data for this pixel. */
-  const size_t sample_offset = pixel_index * max_samples_per_pixel_;
-
-  out_samples.reserve(num_samples);
-  for (uint32_t i = 0; i < num_samples && i < uint32_t(max_samples_per_pixel_); i++) {
-    out_samples.push_back(sample_data_.data()[sample_offset + i]);
-  }
-}
-
-size_t DeepRenderBuffers::get_total_sample_count() const
-{
-  if (!is_allocated()) {
-    return 0;
-  }
-
-  size_t total = 0;
-  const uint32_t *counts = sample_counts_.data();
-  const size_t num_pixels = static_cast<size_t>(width_) * height_;
-
-  for (size_t i = 0; i < num_pixels; i++) {
-    total += counts[i];
-  }
-
-  return total;
-}
-
-void DeepRenderBuffers::sort_samples_by_depth()
-{
-  if (!is_allocated()) {
-    return;
-  }
-
-  const size_t num_pixels = static_cast<size_t>(width_) * height_;
-  const uint32_t *counts = sample_counts_.data();
-  DeepSampleData *data = sample_data_.data();
-
-  for (size_t pixel = 0; pixel < num_pixels; pixel++) {
-    const uint32_t num_samples = counts[pixel];
-    if (num_samples <= 1) {
-      continue;  /* Nothing to sort. */
+  /* A pixel whose slots are full may count one claim too many for a moment (deep_write.h). */
+  const uint32_t num_samples = std::min(sample_counts_.data()[pixel_index],
+                                        uint32_t(max_samples_per_pixel_));
+  const float *slot = sample_data_.data() + pixel_index * max_samples_per_pixel_ * stride_;
+  out_samples.resize(num_samples);
+  for (uint32_t i = 0; i < num_samples; i++, slot += stride_) {
+    DeepSampleData &out = out_samples[i];
+    out.z = slot[0];
+    out.z_back = slot[1];
+    out.stop = slot[2];
+    out.count = slot[3];
+    if (stride_ >= DEEP_STRIDE_FULL) {
+      out.r = slot[4];
+      out.g = slot[5];
+      out.b = slot[6];
+      memcpy(&out.object, slot + 7, sizeof(out.object));
     }
-
-    const size_t offset = pixel * max_samples_per_pixel_;
-    sort(data + offset, data + offset + num_samples);
   }
 }
 
-void DeepRenderBuffers::merge_nearby_samples()
+void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
 {
-  if (!is_allocated() || depth_merge_threshold_ <= 0.0f) {
+  std::sort(samples.begin(), samples.end());
+  if (samples.size() <= 1 || depth_merge_threshold_ <= 0.0f) {
     return;
   }
 
-  const size_t num_pixels = static_cast<size_t>(width_) * height_;
-  uint32_t *counts = sample_counts_.data();
-  DeepSampleData *data = sample_data_.data();
-
-  for (size_t pixel = 0; pixel < num_pixels; pixel++) {
-    uint32_t num_samples = counts[pixel];
-    if (num_samples <= 1) {
-      continue;
-    }
-
-    const size_t offset = pixel * max_samples_per_pixel_;
-    DeepSampleData *s = data + offset;
-
-    /* Group by depth and add up light, stops and counts, so the driver can turn each group into
-     * deep alpha and colour. The object that covers more of the group gives it its id. */
-    uint32_t w = 0;
-    for (uint32_t r = 0; r < num_samples; r++) {
-      const DeepSampleData cur = s[r];
-      if (w > 0) {
-        DeepSampleData &prev = s[w - 1];
-        const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
-        const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
-        const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
-                                         std::abs(cur.z - prev.z) < depth_merge_threshold_;
-        if (prev_volume == cur_volume && close) {
-          if (cur.stop > prev.stop) {
-            prev.object = cur.object;
-          }
-          prev.r += cur.r;
-          prev.g += cur.g;
-          prev.b += cur.b;
-          prev.stop += cur.stop;
-          prev.count += cur.count;
-          prev.z_back = prev_volume ? std::max(prev.z_back, cur.z_back) : prev.z;
-          continue;
+  size_t w = 0;
+  for (size_t r = 0; r < samples.size(); r++) {
+    const DeepSampleData cur = samples[r];
+    if (w > 0) {
+      DeepSampleData &prev = samples[w - 1];
+      const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
+      const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
+      const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
+                                       std::abs(cur.z - prev.z) < depth_merge_threshold_;
+      if (prev_volume == cur_volume && close) {
+        if (cur.stop > prev.stop) {
+          prev.object = cur.object;
         }
+        prev.r += cur.r;
+        prev.g += cur.g;
+        prev.b += cur.b;
+        prev.stop += cur.stop;
+        prev.count += cur.count;
+        prev.z_back = prev_volume ? std::max(prev.z_back, cur.z_back) : prev.z;
+        continue;
       }
-      s[w++] = cur;
     }
-    counts[pixel] = w;
+    samples[w++] = cur;
   }
-}
-
-void DeepRenderBuffers::compute_sample_offsets()
-{
-  if (!is_allocated()) {
-    return;
-  }
-
-  const size_t num_pixels = static_cast<size_t>(width_) * height_;
-  sample_offsets_.resize(num_pixels);
-
-  /* Compute prefix sum of sample counts.
-   * Note: For deep buffers we use a fixed layout where each pixel has
-   * max_samples_per_pixel slots, so offset = pixel_index * max_samples_per_pixel. */
-  for (size_t i = 0; i < num_pixels; i++) {
-    sample_offsets_[i] = i * max_samples_per_pixel_;
-  }
+  samples.resize(w);
 }
 
 /** \} */

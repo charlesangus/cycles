@@ -61,6 +61,8 @@ class Film : public Node {
   NODE_SOCKET_API(int, deep_peel)
   /* Depth within which camera paths share a deep sample in the kernel (scene units). */
   NODE_SOCKET_API(float, deep_merge_threshold)
+  /* Deep samples keep only depth and coverage: no light, no object. */
+  NODE_SOCKET_API(bool, deep_opacity_only)
 
   void set_deep_samples_ptr(uint64_t ptr)
   {

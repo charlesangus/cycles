@@ -161,8 +161,10 @@ KERNEL_STRUCT_MEMBER(film, int, deep_height)
 KERNEL_STRUCT_MEMBER(film, int, deep_peel)
 /* Paths hitting within this depth of a pixel's deep sample add into it (kernel/film/deep_write.h). */
 KERNEL_STRUCT_MEMBER(film, float, deep_merge_threshold)
+/* Floats of a deep sample slot: 4 when only opacity is kept, 8 with light and object
+ * (kernel/film/deep_write.h). */
+KERNEL_STRUCT_MEMBER(film, int, deep_stride)
 /* Padding: keeps the 64-bit pointers below 8-byte aligned and KernelFilm a multiple of 16. */
-KERNEL_STRUCT_MEMBER(film, int, deep_pad1)
 KERNEL_STRUCT_MEMBER(film, int, deep_pad2)
 KERNEL_STRUCT_MEMBER(film, int, deep_pad3)
 KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE

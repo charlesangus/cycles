@@ -706,8 +706,7 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
     if (kernel_data.film.use_deep_output && kernel_data.film.deep_peel == 0 &&
         INTEGRATOR_STATE(state, path, bounce) == 0)
     {
-      ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                      kernel_data.film.deep_samples_ptr;
+      ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
       ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                     kernel_data.film.deep_sample_counts_ptr;
       if (deep_samples && deep_sample_counts) {

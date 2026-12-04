@@ -884,12 +884,15 @@ void PathTrace::sync_deep_output_buffers()
     deep_output_driver_ = make_unique<DeepOutputDriver>(device_);
   }
   const int max_samples = max(kfilm.deep_max_samples, 1);
-  if (!deep_output_driver_->is_enabled() || deep_output_driver_->get_width() != full_params_.width ||
+  const int stride = kfilm.deep_stride;
+  if (!deep_output_driver_->is_enabled() ||
+      deep_output_driver_->get_width() != full_params_.width ||
       deep_output_driver_->get_height() != full_params_.height ||
-      deep_output_driver_->get_max_samples_per_pixel() != max_samples)
+      deep_output_driver_->get_max_samples_per_pixel() != max_samples ||
+      deep_output_driver_->get_stride() != stride)
   {
     deep_output_driver_->set_enabled(true);
-    deep_output_driver_->reset(full_params_.width, full_params_.height, max_samples);
+    deep_output_driver_->reset(full_params_.width, full_params_.height, max_samples, stride);
   }
 
   vector<DeepOutputDriver::SliceParams> slices;

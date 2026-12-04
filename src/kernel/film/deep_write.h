@@ -31,20 +31,19 @@ CCL_NAMESPACE_BEGIN
 
 #  define DEEP_SLOT_NONE 0xFFFFFFFFu
 
-/**
- * Deep sample data structure for kernel use.
- * Matches DeepSampleData in session/deep_buffers.h.
- */
-struct ccl_align(32) KernelDeepSample {
-  float z;
-  float z_back;
-  /* Paths that ended at this sample (see above), and the number of path samples merged in. */
-  float stop;
-  float count;
-  float r, g, b;
-  /* The kernel object the sample's paths hit (OBJECT_NONE for the background). */
-  uint object;
-};
+/* A sample is a slot of kernel_data.film.deep_stride floats (DeepRenderBuffers): depth, back
+ * depth, the paths that ended there (see above) and the path samples merged in; the full layout
+ * adds the light and the kernel object hit (OBJECT_NONE for the background), the opacity layout
+ * stops after the counts. The host reads them in DeepRenderBuffers::get_pixel_samples. */
+#  define DEEP_SLOT_Z 0
+#  define DEEP_SLOT_Z_BACK 1
+#  define DEEP_SLOT_STOP 2
+#  define DEEP_SLOT_COUNT 3
+#  define DEEP_SLOT_R 4
+#  define DEEP_SLOT_G 5
+#  define DEEP_SLOT_B 6
+#  define DEEP_SLOT_OBJECT 7
+#  define DEEP_SLOT_FULL_STRIDE 8
 
 /* Makes a newly claimed sample's fields visible before its depth, which publishes it to the other
  * paths of the pixel (they skip slots whose depth is still 0). */
@@ -74,8 +73,8 @@ ccl_device_inline bool deep_same_depth(const float z,
 }
 
 /**
- * Add a camera path's hit to the pixel's deep samples and return the slot it went to
- * (DEEP_SLOT_NONE only when there is no buffer).
+ * Add a camera path's hit to the pixel's deep samples and return the float offset of the slot it
+ * went to (DEEP_SLOT_NONE only when there is no buffer).
  *
  * Paths at the same depth (deep_merge_threshold) share one sample: its light, stops and path count
  * add up as they are traced, so a pixel needs a slot per surface (or volume segment) it sees, not
@@ -92,7 +91,7 @@ ccl_device_inline bool deep_same_depth(const float z,
 ccl_device_inline uint32_t
 film_write_deep_sample_transparent(KernelGlobals kg,
                                    const uint32_t pixel_index,
-                                   ccl_global KernelDeepSample *ccl_restrict deep_samples,
+                                   ccl_global float *ccl_restrict deep_samples,
                                    ccl_global uint32_t *ccl_restrict sample_counts,
                                    const int object,
                                    const float z,
@@ -105,24 +104,27 @@ film_write_deep_sample_transparent(KernelGlobals kg,
   if (pixel_index >= num_pixels || max_samples == 0 || !(z > 0.0f)) {
     return DEEP_SLOT_NONE;
   }
+  const uint32_t stride = (uint32_t)kernel_data.film.deep_stride;
+  const bool full = stride >= DEEP_SLOT_FULL_STRIDE;
   const uint64_t base = (uint64_t)pixel_index * max_samples;
-  if (base + max_samples > (uint64_t)DEEP_SLOT_NONE) {
+  if ((base + max_samples) * stride > (uint64_t)DEEP_SLOT_NONE) {
     return DEEP_SLOT_NONE;
   }
 
   const bool volume = z_back > z + 1e-6f;
   const float threshold = kernel_data.film.deep_merge_threshold;
+  const float id = __uint_as_float((uint)object);
   uint32_t slot = DEEP_SLOT_NONE;
 
-  /* A sample at this depth already? */
+  /* A sample at this depth already? (The opacity layout has no ids to keep apart.) */
   const uint32_t n = min(sample_counts[pixel_index], max_samples);
   for (uint32_t i = 0; i < n; i++) {
-    const ccl_global KernelDeepSample *s = &deep_samples[base + i];
-    const float sz = s->z;
-    if (sz > 0.0f && s->object == (uint)object &&
-        deep_same_depth(z, z_back, volume, sz, s->z_back, threshold))
+    const ccl_global float *s = deep_samples + (base + i) * stride;
+    const float sz = s[DEEP_SLOT_Z];
+    if (sz > 0.0f && (!full || __float_as_uint(s[DEEP_SLOT_OBJECT]) == (uint)object) &&
+        deep_same_depth(z, z_back, volume, sz, s[DEEP_SLOT_Z_BACK], threshold))
     {
-      slot = (uint32_t)(base + i);
+      slot = (uint32_t)((base + i) * stride);
       break;
     }
   }
@@ -132,27 +134,29 @@ film_write_deep_sample_transparent(KernelGlobals kg,
     if (idx < max_samples) {
       /* A new depth (another path of the pixel may claim the same one at the same time: the
        * output driver merges such pairs). */
-      slot = (uint32_t)(base + idx);
-      deep_samples[slot].z_back = z_back;
-      deep_samples[slot].object = (uint)object;
+      slot = (uint32_t)((base + idx) * stride);
+      deep_samples[slot + DEEP_SLOT_Z_BACK] = z_back;
+      if (full) {
+        deep_samples[slot + DEEP_SLOT_OBJECT] = id;
+      }
       deep_publish_fence();
-      deep_samples[slot].z = z;
+      deep_samples[slot + DEEP_SLOT_Z] = z;
     }
     else {
       /* Full: join the nearest published depth (volumes prefer volumes). */
       atomic_fetch_and_add_uint32(&sample_counts[pixel_index], (uint32_t)-1);
       float best = FLT_MAX;
       for (uint32_t i = 0; i < max_samples; i++) {
-        const ccl_global KernelDeepSample *s = &deep_samples[base + i];
-        const float sz = s->z;
+        const ccl_global float *s = deep_samples + (base + i) * stride;
+        const float sz = s[DEEP_SLOT_Z];
         if (!(sz > 0.0f)) {
           continue;
         }
-        const bool svolume = s->z_back > sz + 1e-6f;
+        const bool svolume = s[DEEP_SLOT_Z_BACK] > sz + 1e-6f;
         const float d = fabsf(sz - z) + (svolume != volume ? 1e30f : 0.0f);
         if (d < best) {
           best = d;
-          slot = (uint32_t)(base + i);
+          slot = (uint32_t)((base + i) * stride);
         }
       }
       if (slot == DEEP_SLOT_NONE) {
@@ -162,21 +166,20 @@ film_write_deep_sample_transparent(KernelGlobals kg,
   }
 
   /* RGB gathers the path's light as it is traced (film_deep_add_light). */
-  atomic_add_and_fetch_float(&deep_samples[slot].stop, stop);
-  atomic_add_and_fetch_float(&deep_samples[slot].count, 1.0f);
+  atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_STOP], stop);
+  atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_COUNT], 1.0f);
   return slot;
 }
 
 /**
  * Write the deep sample of the opaque background.
  */
-ccl_device_inline uint32_t film_write_deep_sample(
-    KernelGlobals kg,
-    const uint32_t pixel_index,
-    ccl_global KernelDeepSample *ccl_restrict deep_samples,
-    ccl_global uint32_t *ccl_restrict sample_counts,
-    const float z,
-    const float z_back)
+ccl_device_inline uint32_t film_write_deep_sample(KernelGlobals kg,
+                                                  const uint32_t pixel_index,
+                                                  ccl_global float *ccl_restrict deep_samples,
+                                                  ccl_global uint32_t *ccl_restrict sample_counts,
+                                                  const float z,
+                                                  const float z_back)
 {
   return film_write_deep_sample_transparent(
       kg, pixel_index, deep_samples, sample_counts, OBJECT_NONE, z, z_back);
@@ -191,7 +194,7 @@ ccl_device_inline uint32_t film_write_deep_sample(
 ccl_device_inline uint32_t
 film_write_deep_sample_volume(KernelGlobals kg,
                               const uint32_t pixel_index,
-                              ccl_global KernelDeepSample *ccl_restrict deep_samples,
+                              ccl_global float *ccl_restrict deep_samples,
                               ccl_global uint32_t *ccl_restrict sample_counts,
                               const int object,
                               const float alpha,
@@ -208,18 +211,19 @@ ccl_device_inline void film_deep_add_light(KernelGlobals kg,
                                            const uint32_t slot,
                                            const Spectrum contribution)
 {
-  if (slot == DEEP_SLOT_NONE || !kernel_data.film.use_deep_output) {
+  if (slot == DEEP_SLOT_NONE || !kernel_data.film.use_deep_output ||
+      kernel_data.film.deep_stride < DEEP_SLOT_FULL_STRIDE)
+  {
     return;
   }
-  ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                  kernel_data.film.deep_samples_ptr;
+  ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
   if (!deep_samples) {
     return;
   }
   const float3 rgb = spectrum_to_rgb(contribution);
-  atomic_add_and_fetch_float(&deep_samples[slot].r, rgb.x);
-  atomic_add_and_fetch_float(&deep_samples[slot].g, rgb.y);
-  atomic_add_and_fetch_float(&deep_samples[slot].b, rgb.z);
+  atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_R], rgb.x);
+  atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_G], rgb.y);
+  atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_B], rgb.z);
 }
 
 /* The path carried on through the sample's surface (a transparent bounce): it didn't end there. */
@@ -228,12 +232,11 @@ ccl_device_inline void film_deep_pass_through(KernelGlobals kg, const uint32_t s
   if (slot == DEEP_SLOT_NONE || !kernel_data.film.use_deep_output) {
     return;
   }
-  ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                  kernel_data.film.deep_samples_ptr;
+  ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
   if (deep_samples) {
     /* Take back this path's stop (1: pass-through happens on surfaces); other paths may share the
      * sample. */
-    atomic_add_and_fetch_float(&deep_samples[slot].stop, -1.0f);
+    atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_STOP], -1.0f);
   }
 }
 

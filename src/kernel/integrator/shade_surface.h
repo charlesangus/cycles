@@ -852,8 +852,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
           const float alpha = average(surface_shader_alpha(&sd));
           if (alpha > 0.0f) {
             const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-            ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                            kernel_data.film.deep_samples_ptr;
+            ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
             ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                           kernel_data.film.deep_sample_counts_ptr;
             if (deep_samples && deep_sample_counts) {

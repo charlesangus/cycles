@@ -1740,8 +1740,7 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
   if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
     /* Only write if volume has extinction (opacity). */
     if (!is_zero(coeff.sigma_t)) {
-      ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                      kernel_data.film.deep_samples_ptr;
+      ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
       ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                     kernel_data.film.deep_sample_counts_ptr;
       if (deep_samples && deep_sample_counts) {
@@ -1891,12 +1890,12 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   float prev_transmittance = vstate.transmittance;
   const bool write_deep = kernel_data.film.use_deep_output &&
                           (INTEGRATOR_STATE(state, path, bounce) == 0);
-  ccl_global KernelDeepSample *deep_samples = nullptr;
+  ccl_global float *deep_samples = nullptr;
   ccl_global uint32_t *deep_sample_counts = nullptr;
   uint32_t pixel_index = 0;
 
   if (write_deep) {
-    deep_samples = (ccl_global KernelDeepSample *)kernel_data.film.deep_samples_ptr;
+    deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
     deep_sample_counts = (ccl_global uint32_t *)kernel_data.film.deep_sample_counts_ptr;
     pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
   }
@@ -2488,8 +2487,7 @@ ccl_device_forceinline void volume_integrate_ray_marching(
         /* Only write deep sample if segment has meaningful opacity. */
         const float deep_segment_alpha_epsilon = 1e-6f;
         if (segment_alpha > deep_segment_alpha_epsilon) {
-          ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                          kernel_data.film.deep_samples_ptr;
+          ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
           ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                         kernel_data.film.deep_sample_counts_ptr;
           if (deep_samples && deep_sample_counts) {

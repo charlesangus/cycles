@@ -17,6 +17,8 @@
 #include "scene/shader_nodes.h"
 #include "session/session.h"
 
+#include "hydra/natron/HydraDeepBuffer.h"
+
 #include <pxr/imaging/hd/renderBuffer.h>
 
 #include <algorithm>
@@ -277,10 +279,20 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
   std::vector<ustring> primvarAovs;
   bool uvPass = false;
   bool deep = false;
+  bool deepOpacityOnly = false;
   bool color = false;
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     if (aovBinding.aovName == HdCyclesDeepAovToken()) {
       deep = true;
+      const auto content = aovBinding.aovSettings.find(TfToken(kHydraDeepAovSettingContent));
+      if (content != aovBinding.aovSettings.end()) {
+        const VtValue &value = content->second;
+        deepOpacityOnly = (value.IsHolding<std::string>() &&
+                           value.UncheckedGet<std::string>() == kHydraDeepAovContentOpacity) ||
+                          (value.IsHolding<TfToken>() &&
+                           value.UncheckedGet<TfToken>().GetString() ==
+                               kHydraDeepAovContentOpacity);
+      }
       continue;
     }
     color = color || aovBinding.aovName == HdAovTokens->color;
@@ -321,6 +333,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     pass->set_name(ustring(HdAovTokens->color.GetString()));
   }
   scene->film->set_use_deep_output(deep);
+  scene->film->set_deep_opacity_only(deep && deepOpacityOnly);
 
   const bool changed = primvarAovs != _primvarAovs || uvPass != _uvPass;
   _primvarAovs = std::move(primvarAovs);

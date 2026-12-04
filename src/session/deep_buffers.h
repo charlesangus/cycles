@@ -13,25 +13,26 @@ CCL_NAMESPACE_BEGIN
 /* -------------------------------------------------------------------- */
 /** \name Deep Sample Data Structure
  *
- * Stores a single deep sample with its light, coverage, depth and object.
- * Each pixel can have multiple samples at different depths.
+ * A deep sample as the host reads it from the kernel's slots (kernel/film/deep_write.h): its
+ * depths, coverage, light and object.
  * \{ */
 
-/* Must match KernelDeepSample alignment in kernel/film/deep_write.h. */
-struct alignas(32) DeepSampleData {
+/* The floats of a kernel slot: the opacity layout ends after count, the full layout after object
+ * (DEEP_SLOT_* in kernel/film/deep_write.h). */
+enum DeepSlotStride { DEEP_STRIDE_OPACITY = 4, DEEP_STRIDE_FULL = 8 };
+
+struct DeepSampleData {
   /* Front depth (ray hit distance from camera). */
-  float z;
+  float z = 0.0f;
   /* Back depth (for volumetric samples, equals z for surfaces). */
-  float z_back;
+  float z_back = 0.0f;
   /* Paths that ended at this sample, and how many path samples it holds (kernel/film/deep_write.h:
    * RGB is the light those paths gathered). */
-  float stop;
-  float count;
-  float r, g, b;
-  /* The kernel object the paths hit (~0 for none). */
-  uint32_t object;
-
-  DeepSampleData() : z(0), z_back(0), stop(0), count(0), r(0), g(0), b(0), object(~0u) {}
+  float stop = 0.0f;
+  float count = 0.0f;
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  /* The kernel object the paths hit (~0 for none, and in the opacity layout). */
+  uint32_t object = ~0u;
 
   /* Compare by depth for sorting. */
   bool operator<(const DeepSampleData &other) const
@@ -46,7 +47,8 @@ struct alignas(32) DeepSampleData {
 /** \name Deep Render Buffers
  *
  * Manages per-pixel deep sample storage during rendering.
- * Uses a fixed maximum samples per pixel with atomic counting.
+ * Uses a fixed maximum samples per pixel with atomic counting, each sample a slot of `stride`
+ * floats.
  * \{ */
 
 class DeepRenderBuffers {
@@ -56,7 +58,7 @@ class DeepRenderBuffers {
 
   /* Reset buffers for new render. False, with nothing allocated, when the host or the device has
    * no room for them. */
-  bool reset(int width, int height, int max_samples);
+  bool reset(int width, int height, int max_samples, int stride);
 
   /* Clear all sample data. */
   void zero();
@@ -67,36 +69,12 @@ class DeepRenderBuffers {
   /* Copy configuration to device before render. */
   void copy_to_device();
 
-  /* Get samples for a single pixel (host-side, after copy_from_device). */
-  void get_pixel_samples(int x, int y, vector<DeepSampleData> &out_samples) const;
+  /* The samples of a pixel (host-side, after copy_from_device), in slot order. */
+  void get_pixel_samples(size_t pixel_index, vector<DeepSampleData> &out_samples) const;
 
-  /* Get total number of samples across all pixels. */
-  size_t get_total_sample_count() const;
-
-  /* Sort all samples by depth (call before output). */
-  void sort_samples_by_depth();
-
-  /* Merge nearby samples within threshold (reduces output size). */
-  void merge_nearby_samples();
-
-  /* Compute sample offsets (call after copy_from_device, before accessing via offsets). */
-  void compute_sample_offsets();
-
-  /* Host-side accessors for reading sample data after copy_from_device(). */
-  const uint32_t *get_sample_counts_host() const
-  {
-    return sample_counts_.data();
-  }
-
-  const uint32_t *get_sample_offsets_host() const
-  {
-    return sample_offsets_.data();
-  }
-
-  const DeepSampleData *get_sample_data_host() const
-  {
-    return sample_data_.data();
-  }
+  /* Sorts samples front to back and merges those within the depth merge threshold: their light,
+   * stops and counts add up, and the object with more stops gives the merged sample its id. */
+  void sort_and_merge(vector<DeepSampleData> &samples) const;
 
   int get_width() const
   {
@@ -113,20 +91,14 @@ class DeepRenderBuffers {
     return max_samples_per_pixel_;
   }
 
-  float get_depth_merge_threshold() const
+  int get_stride() const
   {
-    return depth_merge_threshold_;
+    return stride_;
   }
 
-  float get_alpha_merge_threshold() const
+  void set_depth_merge_threshold(const float threshold)
   {
-    return alpha_merge_threshold_;
-  }
-
-  void set_merge_thresholds(const float depth_threshold, const float alpha_threshold)
-  {
-    depth_merge_threshold_ = depth_threshold;
-    alpha_merge_threshold_ = alpha_threshold;
+    depth_merge_threshold_ = threshold;
   }
 
   const device_vector<uint32_t> &get_sample_counts() const
@@ -139,12 +111,13 @@ class DeepRenderBuffers {
     return sample_counts_.data();
   }
 
-  const device_vector<DeepSampleData> &get_sample_data() const
+  /* The slots as the kernel lays them out: max_samples_per_pixel * stride floats a pixel. */
+  const device_vector<float> &get_slot_data() const
   {
     return sample_data_;
   }
 
-  DeepSampleData *get_sample_data_data()
+  float *get_slot_data_data()
   {
     return sample_data_.data();
   }
@@ -168,22 +141,19 @@ class DeepRenderBuffers {
 
   /* Configuration from scene settings. */
   int max_samples_per_pixel_ = 16;
+  int stride_ = DEEP_STRIDE_FULL;
   float depth_merge_threshold_ = 0.01f;
-  float alpha_merge_threshold_ = 0.01f;
 
   /* Per-pixel sample count (atomic during render). */
   device_vector<uint32_t> sample_counts_;
 
-  /* Sample data: width * height * max_samples_per_pixel entries
-   * Organized as: pixel[0].samples[0..n], pixel[1].samples[0..n], ... */
-  device_vector<DeepSampleData> sample_data_;
+  /* Slots: width * height * max_samples_per_pixel of stride floats each, organized as
+   * pixel[0].samples[0..n], pixel[1].samples[0..n], ... */
+  device_vector<float> sample_data_;
 
   /* Device pointer for kernel access. */
   device_ptr d_sample_counts_ = 0;
   device_ptr d_sample_data_ = 0;
-
-  /* Computed sample offsets for each pixel (prefix sum of counts). */
-  vector<uint32_t> sample_offsets_;
 
   /* Check if buffers are allocated. */
   bool is_allocated() const
