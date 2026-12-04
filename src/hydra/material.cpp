@@ -49,6 +49,7 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     ((cyclesSurface, "cycles:surface"))
     ((cyclesDisplacement, "cycles:displacement"))
     ((cyclesVolume, "cycles:volume"))
+    ((cyclesDisplacementMethod, "cycles:displacement_method"))
     (UsdPreviewSurface)
     (UsdUVTexture)
     (UsdPrimvarReader_float)
@@ -289,6 +290,34 @@ HdMaterialNetworkSchema MaterialNetwork(const HdContainerDataSourceHandle &primD
   return network;
 }
 
+/* Read from the network config, which a scene index sets without a node to hang it on. Unset or
+ * unrecognised keeps bump. */
+DisplacementMethod ReadDisplacementMethod(HdMaterialNetworkSchema network)
+{
+  const HdSampledDataSourceHandle ds = network.GetConfig().Get(
+      CyclesMaterialTokens->cyclesDisplacementMethod);
+  if (!ds) {
+    return DISPLACE_BUMP;
+  }
+
+  const VtValue value = ds->GetValue(0.0f);
+  std::string method;
+  if (value.IsHolding<TfToken>()) {
+    method = value.UncheckedGet<TfToken>().GetString();
+  }
+  else if (value.IsHolding<std::string>()) {
+    method = value.UncheckedGet<std::string>();
+  }
+
+  if (method == "true") {
+    return DISPLACE_TRUE;
+  }
+  if (method == "both") {
+    return DISPLACE_BOTH;
+  }
+  return DISPLACE_BUMP;
+}
+
 bool IsConnected(HdMaterialNodeSchema nodeSchema, const TfToken &input)
 {
   return nodeSchema.GetInputConnections().Get(input).GetNumElements() > 0;
@@ -381,6 +410,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     const HdMaterialNetworkSchema network = MaterialNetwork(primDs);
 
     if (network) {
+      _shader->set_displacement_method(ReadDisplacementMethod(network));
       if (!_nodes.empty() && !dirtyResource) {
         if (UpdateParameters(network)) {
           PopulateShaderGraph(network);
@@ -941,6 +971,7 @@ void HdCyclesMaterial::SyncAovOutputs(const HdRenderIndex &renderIndex, Scene *s
 
   const HdMaterialNetworkSchema network = MaterialNetwork(sceneIndex->GetPrim(GetId()).dataSource);
   if (network) {
+    _shader->set_displacement_method(ReadDisplacementMethod(network));
     PopulateShaderGraph(network);
     _shader->tag_modified();
   }
