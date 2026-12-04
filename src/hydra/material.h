@@ -44,6 +44,13 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
     return _shader;
   }
 
+  /* The shader for Volume prims: the volume output of the material's graph without a surface or
+   * displacement, or null when the graph has never had a volume. */
+  CCL_NS::Shader *GetVolumeShader() const
+  {
+    return _volumeShader;
+  }
+
   /* Rebuilds the shader graph from the render index's scene, after the primvar AOVs the session
    * renders changed. The caller holds the scene lock. */
   void SyncAovOutputs(const PXR_NS::HdRenderIndex &renderIndex, CCL_NS::Scene *scene);
@@ -78,13 +85,15 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
                          const PXR_NS::SdfPath &nodePath,
                          CCL_NS::ShaderGraph *shaderGraph);
 
-  void PopulateShaderGraph(PXR_NS::HdMaterialNetworkSchema network);
+  void PopulateShaderGraph(PXR_NS::HdMaterialNetworkSchema network, CCL_NS::Scene *scene);
+  void UpdateVolumeShader(CCL_NS::ShaderGraph *graph, CCL_NS::Scene *scene);
   void PopulateFallbackShaderGraph(bool rebuild = false);
 
   std::vector<CCL_NS::ustring> PrimvarAovs() const;
 
   const HdCyclesSession *_session = nullptr;
   CCL_NS::Shader *_shader = nullptr;
+  CCL_NS::Shader *_volumeShader = nullptr;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
 };
 

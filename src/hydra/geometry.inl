@@ -106,8 +106,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       /* Volume::create_volume_mesh builds nothing without a volume shader, so a volume with no
        * material, or one with only a surface, would never draw. Materials are synced before
        * rprims, so has_volume_connected is current for the bound graph. */
-      usedShaders[0] = (boundShader && boundShader->has_volume_connected) ?
-                           boundShader :
+      Shader *const volumeShader = material ? material->GetVolumeShader() : nullptr;
+      usedShaders[0] = (volumeShader && volumeShader->has_volume_connected) ?
+                           volumeShader :
                            lock.scene->default_volume;
     }
     else {

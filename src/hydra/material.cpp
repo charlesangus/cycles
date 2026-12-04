@@ -412,8 +412,9 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     if (network) {
       _shader->set_displacement_method(ReadDisplacementMethod(network));
       if (!_nodes.empty() && !dirtyResource) {
-        if (UpdateParameters(network)) {
-          PopulateShaderGraph(network);
+        /* The volume shader holds a copy of the graph, so it is rebuilt on any change. */
+        if (UpdateParameters(network) || _volumeShader) {
+          PopulateShaderGraph(network, lock.scene);
           _shader->tag_modified();
         }
         else {
@@ -421,7 +422,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
         }
       }
       else {
-        PopulateShaderGraph(network);
+        PopulateShaderGraph(network, lock.scene);
         _shader->tag_modified();
       }
     }
@@ -433,6 +434,9 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
 
   if (_shader->is_modified()) {
     _shader->tag_update(lock.scene);
+  }
+  if (_volumeShader && _volumeShader->is_modified()) {
+    _volumeShader->tag_update(lock.scene);
   }
 
   *dirtyBits = DirtyBits::Clean;
@@ -768,7 +772,7 @@ std::vector<ustring> HdCyclesMaterial::PrimvarAovs() const
   return _session ? _session->GetPrimvarAovs() : std::vector<ustring>();
 }
 
-void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
+void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scene *scene)
 {
   _nodes.clear();
 
@@ -930,7 +934,35 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network)
 
   HdCyclesCreateAovOutputs(graph.get(), PrimvarAovs());
 
+  UpdateVolumeShader(graph.get(), scene);
+
   _shader->set_graph(std::move(graph));
+}
+
+void HdCyclesMaterial::UpdateVolumeShader(ShaderGraph *graph, Scene *scene)
+{
+  ShaderInput *const volume = graph->output()->input("Volume");
+  if (!volume->link && !_volumeShader) {
+    return;
+  }
+
+  /* A Volume prim only uses the volume output of its material. Without the Surface link the
+   * shader has no surface, which makes Cycles skip the volume bounds for camera rays. */
+  unique_ptr<ShaderGraph> volumeGraph = make_unique<ShaderGraph>();
+  if (volume->link) {
+    ShaderNodeSet dependencies;
+    ShaderNodeMap nodeMap;
+    graph->find_dependencies(dependencies, volume);
+    volumeGraph->copy_nodes(dependencies, nodeMap);
+    volumeGraph->connect(nodeMap[volume->link->parent]->output(volume->link->name()),
+                         volumeGraph->output()->input("Volume"));
+  }
+
+  if (!_volumeShader) {
+    _volumeShader = scene->create_node<Shader>();
+  }
+  _volumeShader->set_graph(std::move(volumeGraph));
+  _volumeShader->tag_modified();
 }
 
 void HdCyclesMaterial::PopulateFallbackShaderGraph(const bool rebuild)
@@ -954,6 +986,13 @@ void HdCyclesMaterial::PopulateFallbackShaderGraph(const bool rebuild)
 
   HdCyclesCreateAovOutputs(graph.get(), PrimvarAovs());
 
+  /* A stale volume graph must not survive the fallback; an empty one has no volume, so Volume
+   * prims use the default volume shader. */
+  if (_volumeShader) {
+    _volumeShader->set_graph(make_unique<ShaderGraph>());
+    _volumeShader->tag_modified();
+  }
+
   _shader->set_graph(std::move(graph));
   _shader->tag_modified();
 }
@@ -972,7 +1011,7 @@ void HdCyclesMaterial::SyncAovOutputs(const HdRenderIndex &renderIndex, Scene *s
   const HdMaterialNetworkSchema network = MaterialNetwork(sceneIndex->GetPrim(GetId()).dataSource);
   if (network) {
     _shader->set_displacement_method(ReadDisplacementMethod(network));
-    PopulateShaderGraph(network);
+    PopulateShaderGraph(network, scene);
     _shader->tag_modified();
   }
   else {
@@ -980,6 +1019,9 @@ void HdCyclesMaterial::SyncAovOutputs(const HdRenderIndex &renderIndex, Scene *s
   }
 
   _shader->tag_update(scene);
+  if (_volumeShader && _volumeShader->is_modified()) {
+    _volumeShader->tag_update(scene);
+  }
 }
 
 void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
@@ -995,8 +1037,12 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
 
   if (!keep_nodes) {
     lock.scene->delete_node(_shader);
+    if (_volumeShader) {
+      lock.scene->delete_node(_volumeShader);
+    }
   }
   _shader = nullptr;
+  _volumeShader = nullptr;
 }
 
 void HdCyclesMaterial::Initialize(HdRenderParam *renderParam)
