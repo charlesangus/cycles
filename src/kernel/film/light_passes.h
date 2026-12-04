@@ -716,7 +716,8 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
                                            deep_samples,
                                            deep_sample_counts,
                                            far_z,
-                                           far_z);
+                                           far_z,
+                                           INTEGRATOR_STATE(state, path, deep_weight));
       }
     }
 #endif

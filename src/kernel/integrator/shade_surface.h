@@ -582,7 +582,9 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 #ifdef __DEEP_OUTPUT__
     /* The camera path goes on through: its deep sample here doesn't end it. */
     if (INTEGRATOR_STATE(state, path, bounce) == 0) {
-      film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot));
+      film_deep_pass_through(kg,
+                             INTEGRATOR_STATE(state, path, deep_slot),
+                             INTEGRATOR_STATE(state, path, deep_weight));
     }
 #endif
   }
@@ -844,9 +846,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
       surface_shader_prepare_closures(kg, state, &sd, path_visibility);
 
 #ifdef __DEEP_OUTPUT__
-      /* Write deep sample at primary camera ray intersection (bounce 0).
-       * Use shader alpha for transparent surfaces; RGB is applied via Deep Recolor. */
+      /* Write deep sample at primary camera ray intersection (bounce 0). A surface that writes
+       * none must not take back the stop of the sample in front when the path passes through. */
       if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
+        INTEGRATOR_STATE_WRITE(state, path, deep_slot) = DEEP_SLOT_NONE;
         const float depth = camera_z_depth(kg, sd.P);
         if (depth > 0.0f) {
           const float alpha = average(surface_shader_alpha(&sd));
@@ -857,7 +860,14 @@ ccl_device int integrate_surface(KernelGlobals kg,
                                                           kernel_data.film.deep_sample_counts_ptr;
             if (deep_samples && deep_sample_counts) {
               INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_transparent(
-                  kg, pixel_index, deep_samples, deep_sample_counts, sd.object, depth, depth);
+                  kg,
+                  pixel_index,
+                  deep_samples,
+                  deep_sample_counts,
+                  sd.object,
+                  depth,
+                  depth,
+                  INTEGRATOR_STATE(state, path, deep_weight));
             }
           }
         }
