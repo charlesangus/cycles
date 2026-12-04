@@ -1760,7 +1760,7 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
 
         /* Write alpha-only sample (RGB=0), color applied via deep recolor. */
         INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-            kg, pixel_index, deep_samples, deep_sample_counts, alpha, z_front, z_back);
+            kg, pixel_index, deep_samples, deep_sample_counts, sd->object, alpha, z_front, z_back);
       }
     }
   }
@@ -1930,7 +1930,14 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
         float z_back = camera_z_depth(kg, P_back);
 
         INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-            kg, pixel_index, deep_samples, deep_sample_counts, segment_alpha, z_front, z_back);
+            kg,
+            pixel_index,
+            deep_samples,
+            deep_sample_counts,
+            sd->object,
+            segment_alpha,
+            z_front,
+            z_back);
       }
 
       /* Update previous transmittance for next segment. */
@@ -2496,7 +2503,14 @@ ccl_device_forceinline void volume_integrate_ray_marching(
 
             /* Write per-segment alpha (RGB=0), color applied via deep recolor. */
             INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-                kg, pixel_index, deep_samples, deep_sample_counts, segment_alpha, z_front, z_back);
+                kg,
+                pixel_index,
+                deep_samples,
+                deep_sample_counts,
+                sd->object,
+                segment_alpha,
+                z_front,
+                z_back);
           }
         }
       }

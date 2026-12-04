@@ -858,7 +858,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
                                                           kernel_data.film.deep_sample_counts_ptr;
             if (deep_samples && deep_sample_counts) {
               INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_transparent(
-                  kg, pixel_index, deep_samples, deep_sample_counts, alpha, depth, depth);
+                  kg, pixel_index, deep_samples, deep_sample_counts, sd.object, depth, depth);
             }
           }
         }

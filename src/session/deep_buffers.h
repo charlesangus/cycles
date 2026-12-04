@@ -13,14 +13,12 @@ CCL_NAMESPACE_BEGIN
 /* -------------------------------------------------------------------- */
 /** \name Deep Sample Data Structure
  *
- * Stores a single deep sample with RGBA color and depth information.
+ * Stores a single deep sample with its light, coverage, depth and object.
  * Each pixel can have multiple samples at different depths.
  * \{ */
 
 /* Must match KernelDeepSample alignment in kernel/film/deep_write.h. */
 struct alignas(32) DeepSampleData {
-  /* Color channels. */
-  float r, g, b, a;
   /* Front depth (ray hit distance from camera). */
   float z;
   /* Back depth (for volumetric samples, equals z for surfaces). */
@@ -29,13 +27,11 @@ struct alignas(32) DeepSampleData {
    * RGB is the light those paths gathered). */
   float stop;
   float count;
+  float r, g, b;
+  /* The kernel object the paths hit (~0 for none). */
+  uint32_t object;
 
-  DeepSampleData() : r(0), g(0), b(0), a(0), z(0), z_back(0), stop(0), count(0) {}
-
-  DeepSampleData(float r_, float g_, float b_, float a_, float z_, float z_back_)
-      : r(r_), g(g_), b(b_), a(a_), z(z_), z_back(z_back_), stop(0), count(0)
-  {
-  }
+  DeepSampleData() : z(0), z_back(0), stop(0), count(0), r(0), g(0), b(0), object(~0u) {}
 
   /* Compare by depth for sorting. */
   bool operator<(const DeepSampleData &other) const

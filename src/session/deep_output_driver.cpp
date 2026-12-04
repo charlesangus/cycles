@@ -698,6 +698,7 @@ void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
     dst.b = (float)(src.b / reach);
     dst.z = src.z;
     dst.z_back = src.z_back;
+    dst.object = src.object;
     reached += src.stop;
   }
 }

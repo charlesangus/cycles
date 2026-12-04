@@ -5,72 +5,10 @@
 #include "session/deep_buffers.h"
 
 #include "device/device.h"
-#include "IMB_deep_sample_merge.hh"
 #include "util/algorithm.h"
 #include "util/log.h"
 
 #include <new>
-
-namespace blender::imbuf::deep_merge {
-
-template<> struct DeepSampleTraits<ccl::DeepSampleData> {
-  static float r(const ccl::DeepSampleData &sample)
-  {
-    return sample.r;
-  }
-
-  static float g(const ccl::DeepSampleData &sample)
-  {
-    return sample.g;
-  }
-
-  static float b(const ccl::DeepSampleData &sample)
-  {
-    return sample.b;
-  }
-
-  static float a(const ccl::DeepSampleData &sample)
-  {
-    return sample.a;
-  }
-
-  static float z(const ccl::DeepSampleData &sample)
-  {
-    return sample.z;
-  }
-
-  static float z_back(const ccl::DeepSampleData &sample)
-  {
-    return sample.z_back;
-  }
-
-  static void set_r(ccl::DeepSampleData &sample, const float value)
-  {
-    sample.r = value;
-  }
-
-  static void set_g(ccl::DeepSampleData &sample, const float value)
-  {
-    sample.g = value;
-  }
-
-  static void set_b(ccl::DeepSampleData &sample, const float value)
-  {
-    sample.b = value;
-  }
-
-  static void set_a(ccl::DeepSampleData &sample, const float value)
-  {
-    sample.a = value;
-  }
-
-  static void set_z_back(ccl::DeepSampleData &sample, const float value)
-  {
-    sample.z_back = value;
-  }
-};
-
-}  // namespace blender::imbuf::deep_merge
 
 CCL_NAMESPACE_BEGIN
 
@@ -247,42 +185,33 @@ void DeepRenderBuffers::merge_nearby_samples()
     const size_t offset = pixel * max_samples_per_pixel_;
     DeepSampleData *s = data + offset;
 
-    /* Path samples that carry their light (count > 0): group by depth and add up light, stops
-     * and counts, so the driver can turn each group into deep alpha and colour. Alpha differences
-     * don't keep samples apart here (glass and an opaque edge at one depth are one layer). */
-    if (s[0].count > 0.0f) {
-      uint32_t w = 0;
-      for (uint32_t r = 0; r < num_samples; r++) {
-        const DeepSampleData cur = s[r];
-        if (w > 0) {
-          DeepSampleData &prev = s[w - 1];
-          const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
-          const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
-          const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
-                                           std::abs(cur.z - prev.z) < depth_merge_threshold_;
-          if (prev_volume == cur_volume && close) {
-            prev.r += cur.r;
-            prev.g += cur.g;
-            prev.b += cur.b;
-            prev.a = cur.a + prev.a * (1.0f - cur.a);
-            prev.stop += cur.stop;
-            prev.count += cur.count;
-            prev.z_back = prev_volume ? std::max(prev.z_back, cur.z_back) : prev.z;
-            continue;
+    /* Group by depth and add up light, stops and counts, so the driver can turn each group into
+     * deep alpha and colour. The object that covers more of the group gives it its id. */
+    uint32_t w = 0;
+    for (uint32_t r = 0; r < num_samples; r++) {
+      const DeepSampleData cur = s[r];
+      if (w > 0) {
+        DeepSampleData &prev = s[w - 1];
+        const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
+        const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
+        const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
+                                         std::abs(cur.z - prev.z) < depth_merge_threshold_;
+        if (prev_volume == cur_volume && close) {
+          if (cur.stop > prev.stop) {
+            prev.object = cur.object;
           }
+          prev.r += cur.r;
+          prev.g += cur.g;
+          prev.b += cur.b;
+          prev.stop += cur.stop;
+          prev.count += cur.count;
+          prev.z_back = prev_volume ? std::max(prev.z_back, cur.z_back) : prev.z;
+          continue;
         }
-        s[w++] = cur;
       }
-      counts[pixel] = w;
-      continue;
+      s[w++] = cur;
     }
-
-    counts[pixel] = blender::imbuf::deep_merge::merge_sorted_deep_samples(
-        data + offset,
-        num_samples,
-        depth_merge_threshold_,
-        alpha_merge_threshold_,
-        deep_volume_depth_epsilon);
+    counts[pixel] = w;
   }
 }
 

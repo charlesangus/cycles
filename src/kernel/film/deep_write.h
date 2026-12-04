@@ -36,12 +36,14 @@ CCL_NAMESPACE_BEGIN
  * Matches DeepSampleData in session/deep_buffers.h.
  */
 struct ccl_align(32) KernelDeepSample {
-  float r, g, b, a;
   float z;
   float z_back;
   /* Paths that ended at this sample (see above), and the number of path samples merged in. */
   float stop;
   float count;
+  float r, g, b;
+  /* The kernel object the sample's paths hit (OBJECT_NONE for the background). */
+  uint object;
 };
 
 /* Makes a newly claimed sample's fields visible before its depth, which publishes it to the other
@@ -54,7 +56,8 @@ struct ccl_align(32) KernelDeepSample {
 #    define deep_publish_fence() ((void)0)
 #  endif
 
-/* Same depth for the merge: surfaces within the merge threshold, volume segments that touch. */
+/* Same depth for the merge: surfaces within the merge threshold, volume segments that touch.
+ * Samples of different objects stay apart so each keeps its own id. */
 ccl_device_inline bool deep_same_depth(const float z,
                                        const float z_back,
                                        const bool volume,
@@ -81,20 +84,20 @@ ccl_device_inline bool deep_same_depth(const float z,
  * every field but the depths is accumulated atomically, and a claimed slot is published by writing
  * its front depth last (> 0: depths start at the near clip).
  *
- * \param alpha: Shader / segment opacity (kept for the alpha-only output).
+ * \param object: The kernel object hit (OBJECT_NONE for none).
  * \param stop: Paths ending here: 1 for surfaces, the opacity for volume segments.
  * \param z: Front depth (distance from camera)
  * \param z_back: Back depth (same as z for surfaces, different for volumes)
  */
-ccl_device_inline uint32_t film_write_deep_sample_transparent(
-    KernelGlobals kg,
-    const uint32_t pixel_index,
-    ccl_global KernelDeepSample *ccl_restrict deep_samples,
-    ccl_global uint32_t *ccl_restrict sample_counts,
-    const float alpha,
-    const float z,
-    const float z_back,
-    const float stop = 1.0f)
+ccl_device_inline uint32_t
+film_write_deep_sample_transparent(KernelGlobals kg,
+                                   const uint32_t pixel_index,
+                                   ccl_global KernelDeepSample *ccl_restrict deep_samples,
+                                   ccl_global uint32_t *ccl_restrict sample_counts,
+                                   const int object,
+                                   const float z,
+                                   const float z_back,
+                                   const float stop = 1.0f)
 {
   /* Bounds check: ensure pixel index is within allocated buffer. */
   const uint32_t num_pixels = kernel_data.film.deep_width * kernel_data.film.deep_height;
@@ -116,7 +119,9 @@ ccl_device_inline uint32_t film_write_deep_sample_transparent(
   for (uint32_t i = 0; i < n; i++) {
     const ccl_global KernelDeepSample *s = &deep_samples[base + i];
     const float sz = s->z;
-    if (sz > 0.0f && deep_same_depth(z, z_back, volume, sz, s->z_back, threshold)) {
+    if (sz > 0.0f && s->object == (uint)object &&
+        deep_same_depth(z, z_back, volume, sz, s->z_back, threshold))
+    {
       slot = (uint32_t)(base + i);
       break;
     }
@@ -129,7 +134,7 @@ ccl_device_inline uint32_t film_write_deep_sample_transparent(
        * output driver merges such pairs). */
       slot = (uint32_t)(base + idx);
       deep_samples[slot].z_back = z_back;
-      deep_samples[slot].a = alpha;
+      deep_samples[slot].object = (uint)object;
       deep_publish_fence();
       deep_samples[slot].z = z;
     }
@@ -163,7 +168,7 @@ ccl_device_inline uint32_t film_write_deep_sample_transparent(
 }
 
 /**
- * Write an opaque deep sample (alpha 1).
+ * Write the deep sample of the opaque background.
  */
 ccl_device_inline uint32_t film_write_deep_sample(
     KernelGlobals kg,
@@ -174,7 +179,7 @@ ccl_device_inline uint32_t film_write_deep_sample(
     const float z_back)
 {
   return film_write_deep_sample_transparent(
-      kg, pixel_index, deep_samples, sample_counts, 1.0f, z, z_back);
+      kg, pixel_index, deep_samples, sample_counts, OBJECT_NONE, z, z_back);
 }
 
 /**
@@ -183,18 +188,19 @@ ccl_device_inline uint32_t film_write_deep_sample(
  * \param z_entry: Depth where ray enters the volume.
  * \param z_exit: Depth where ray exits the volume.
  */
-ccl_device_inline uint32_t film_write_deep_sample_volume(
-    KernelGlobals kg,
-    const uint32_t pixel_index,
-    ccl_global KernelDeepSample *ccl_restrict deep_samples,
-    ccl_global uint32_t *ccl_restrict sample_counts,
-    const float alpha,
-    const float z_entry,
-    const float z_exit)
+ccl_device_inline uint32_t
+film_write_deep_sample_volume(KernelGlobals kg,
+                              const uint32_t pixel_index,
+                              ccl_global KernelDeepSample *ccl_restrict deep_samples,
+                              ccl_global uint32_t *ccl_restrict sample_counts,
+                              const int object,
+                              const float alpha,
+                              const float z_entry,
+                              const float z_exit)
 {
   /* Volumes use z_back to represent the volume thickness. */
   return film_write_deep_sample_transparent(
-      kg, pixel_index, deep_samples, sample_counts, alpha, z_entry, z_exit, alpha);
+      kg, pixel_index, deep_samples, sample_counts, object, z_entry, z_exit, alpha);
 }
 
 /* Add a light contribution of a path to its deep sample. */

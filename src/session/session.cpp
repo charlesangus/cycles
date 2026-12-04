@@ -9,6 +9,7 @@
 #include "integrator/path_trace.h"
 #include "scene/background.h"
 #include "scene/camera.h"
+#include "scene/film.h"
 #include "scene/image.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
@@ -320,6 +321,23 @@ RenderWork Session::run_update_for_next_iteration()
 
   /* Update scene */
   const bool reset_scene = update_scene(delayed_reset_.do_reset);
+
+  if (scene->film->get_use_deep_output()) {
+    deep_object_ids_.assign(scene->objects.size(), DeepObjectIds());
+    for (const Object *object : scene->objects) {
+      const int index = object->get_device_index();
+      if (index < 0 || size_t(index) >= deep_object_ids_.size()) {
+        continue;
+      }
+      DeepObjectIds &ids = deep_object_ids_[index];
+      ids.prim_id = int(object->get_pass_id()) - 1;
+      if (!object->attributes.empty() && object->attributes.front().name() == "instanceId" &&
+          object->attributes.front().type() == TypeFloat)
+      {
+        ids.instance_id = int(*static_cast<const float *>(object->attributes.front().data()));
+      }
+    }
+  }
 
   /* Update buffers for new parameters. After scene update which influences the passes used. */
   bool have_tiles = true;

@@ -168,6 +168,18 @@ class Session {
   /* Get deep output driver (for finalization). */
   DeepOutputDriver *get_deep_output_driver();
 
+  /* Per kernel object of the scene being rendered, its pass id less one and the value of its first
+   * attribute when that is "instanceId" (-1 otherwise): the ids of its deep samples. Filled while
+   * the scene is locked, so the output drivers can read it without taking the scene lock. */
+  struct DeepObjectIds {
+    int prim_id = -1;
+    int instance_id = -1;
+  };
+  const vector<DeepObjectIds> &get_deep_object_ids() const
+  {
+    return deep_object_ids_;
+  }
+
   double get_estimated_remaining_time() const;
 
   void device_free();
@@ -195,6 +207,7 @@ class Session {
   } delayed_reset_;
   std::atomic<uint64_t> reset_requests_{0};
   std::atomic<uint64_t> reset_rendering_{0};
+  vector<DeepObjectIds> deep_object_ids_;
 
   void thread_run();
   void thread_render();

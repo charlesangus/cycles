@@ -133,8 +133,10 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
     return;
   }
 
-  /* Channels in the order Natron's own delegates give them: Z, ZBack, A, then the colour. */
-  enum { kZ, kZBack, kA, kR, kG, kB, kChannels };
+  /* Channels in the order Natron's own delegates give them: Z, ZBack, A, the colour, then the
+   * ids, which the host turns into the hashes of its flat primId. */
+  enum { kZ, kZBack, kA, kR, kG, kB, kPrimId, kInstanceId, kChannels };
+  const auto &objectIds = renderParam->session->get_deep_object_ids();
   auto handed = std::make_shared<Natron::HydraDeepSamples>();
   handed->sampleCounts.resize(numPixels);
   handed->offsets.resize(numPixels);
@@ -156,6 +158,12 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
       handed->channels[kR][i] = s.r;
       handed->channels[kG][i] = s.g;
       handed->channels[kB][i] = s.b;
+      Session::DeepObjectIds ids;
+      if (s.object < objectIds.size()) {
+        ids = objectIds[s.object];
+      }
+      handed->channels[kPrimId][i] = float(ids.prim_id);
+      handed->channels[kInstanceId][i] = float(ids.instance_id);
       ++i;
       const float t = 1.0f - out[3];
       out[0] += t * s.r;
@@ -168,7 +176,7 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
   Natron::HydraDeepBuffer result;
   result.width = uint32_t(width);
   result.height = uint32_t(height);
-  result.channelNames = {"Z", "ZBack", "A", "R", "G", "B"};
+  result.channelNames = {"Z", "ZBack", "A", "R", "G", "B", "primId.id", "instanceId.id"};
   result.samples = std::move(handed);
 
   renderBuffer->WritePixels(flat.data(), GfVec2i(0, 0), GfVec2i(width, height), 4);
