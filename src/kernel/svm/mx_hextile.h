@@ -260,21 +260,13 @@ ccl_device_noinline void svm_node_mx_hextile(KernelGlobals kg,
 {
   const bool is_normal_map = (node.is_normal_map != 0);
 
-  if (!node.has_image) {
-    if (is_normal_map) {
-      if (stack_valid(node.out_offset)) {
-        stack_store_float3(
-            stack, node.out_offset, make_float3(node.default_x, node.default_y, node.default_z));
-      }
+  if (!node.has_image && !is_normal_map) {
+    if (stack_valid(node.out_offset)) {
+      stack_store_float3(
+          stack, node.out_offset, make_float3(node.default_x, node.default_y, node.default_z));
     }
-    else {
-      if (stack_valid(node.out_offset)) {
-        stack_store_float3(
-            stack, node.out_offset, make_float3(node.default_x, node.default_y, node.default_z));
-      }
-      if (stack_valid(node.alpha_offset)) {
-        stack_store_float(stack, node.alpha_offset, node.default_w);
-      }
+    if (stack_valid(node.alpha_offset)) {
+      stack_store_float(stack, node.alpha_offset, node.default_w);
     }
     return;
   }
@@ -306,10 +298,16 @@ ccl_device_noinline void svm_node_mx_hextile(KernelGlobals kg,
                    make_float2(node.offset_min, node.offset_max),
                    tile);
 
+  /* Without an image every normal map tap reads the encoded default, which is then decoded in
+   * each tile's rotated tangent frame like a sampled texel. */
   float4 c[3];
   for (int i = 0; i < 3; i++) {
-    c[i] = svm_image_texture(
-        kg, sd, node.id, dual2(tile.coords[i], tile.ddx[i], tile.ddy[i]), node.image_flags);
+    c[i] = node.has_image ? svm_image_texture(kg,
+                                              sd,
+                                              node.id,
+                                              dual2(tile.coords[i], tile.ddx[i], tile.ddy[i]),
+                                              node.image_flags) :
+                            make_float4(node.default_x, node.default_y, node.default_z, 1.0f);
   }
 
   if (!is_normal_map) {

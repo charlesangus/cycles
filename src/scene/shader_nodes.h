@@ -419,23 +419,25 @@ class MxProceduralNode : public ShaderNode {
  public:
   MxProceduralNode(const NodeType *node_type) : ShaderNode(node_type) {}
 
-  NODE_SOCKET_API(int, output_type)
-  NODE_SOCKET_API(float3, amplitude)
-  NODE_SOCKET_API(float, amplitude_w)
-  NODE_SOCKET_API(float, pivot)
-  NODE_SOCKET_API(int, octaves)
-  NODE_SOCKET_API(float, lacunarity)
-  NODE_SOCKET_API(float, diminish)
-  NODE_SOCKET_API(float3, texcoord)
-  NODE_SOCKET_API(float3, position)
-  NODE_SOCKET_API(float3, freq)
-  NODE_SOCKET_API(float3, offset)
-  NODE_SOCKET_API(float, jitter)
-  NODE_SOCKET_API(float, outmin)
-  NODE_SOCKET_API(float, outmax)
-  NODE_SOCKET_API(bool, clampoutput)
-  NODE_SOCKET_API(int, noise_type)
-  NODE_SOCKET_API(int, style)
+  /* Plain members, not NODE_SOCKET_API: its accessors cache the socket of whichever node type
+   * calls first, and each derived type registers its own subset of these sockets. */
+  int output_type;
+  float3 amplitude;
+  float amplitude_w;
+  float pivot;
+  int octaves;
+  float lacunarity;
+  float diminish;
+  float3 texcoord;
+  float3 position;
+  float3 freq;
+  float3 offset;
+  float jitter;
+  float outmin;
+  float outmax;
+  bool clampoutput;
+  int noise_type;
+  int style;
 };
 
 class MxNoise2DNode : public MxProceduralNode {
@@ -506,29 +508,30 @@ class MxHextileNode : public ImageSlotTextureNode {
   void update_images(const SVMCompiler &compiler) override;
   ShaderNodeType shader_node_type() const override;
 
-  NODE_SOCKET_API(ustring, filename)
-  NODE_SOCKET_API(ustring, colorspace)
-  NODE_SOCKET_API(ImageAlphaType, alpha_type)
-  NODE_SOCKET_API(InterpolationType, interpolation)
-  NODE_SOCKET_API(ExtensionType, extension)
-  NODE_SOCKET_API(float3, default_value)
-  NODE_SOCKET_API(float, default_alpha)
-  NODE_SOCKET_API(float3, texcoord)
-  NODE_SOCKET_API(float2, tiling)
-  NODE_SOCKET_API(float, rotation)
-  NODE_SOCKET_API(float2, rotationrange)
-  NODE_SOCKET_API(float, scale)
-  NODE_SOCKET_API(float2, scalerange)
-  NODE_SOCKET_API(float, offset)
-  NODE_SOCKET_API(float2, offsetrange)
-  NODE_SOCKET_API(float, falloff)
-  NODE_SOCKET_API(float, falloffcontrast)
-  NODE_SOCKET_API(float3, lumacoeffs)
-  NODE_SOCKET_API(float, strength)
-  NODE_SOCKET_API(bool, flip_g)
-  NODE_SOCKET_API(float3, normal)
-  NODE_SOCKET_API(float3, tangent)
-  NODE_SOCKET_API(float3, bitangent)
+  /* Plain members for the same reason as MxProceduralNode. */
+  ustring filename;
+  ustring colorspace;
+  ImageAlphaType alpha_type;
+  InterpolationType interpolation;
+  ExtensionType extension;
+  float3 default_value;
+  float default_alpha;
+  float3 texcoord;
+  float2 tiling;
+  float rotation;
+  float2 rotationrange;
+  float scale;
+  float2 scalerange;
+  float offset;
+  float2 offsetrange;
+  float falloff;
+  float falloffcontrast;
+  float3 lumacoeffs;
+  float strength;
+  bool flip_g;
+  float3 normal;
+  float3 tangent;
+  float3 bitangent;
 };
 
 class MxHextileImageNode : public MxHextileNode {

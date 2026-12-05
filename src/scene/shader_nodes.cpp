@@ -1738,6 +1738,7 @@ static NodeEnum &mx_unified_noise_type_enum()
     noise_type_enum.insert("cell", 1);
     noise_type_enum.insert("worley", 2);
     noise_type_enum.insert("fractal", 3);
+    noise_type_enum.insert("none", 4);
   }
   return noise_type_enum;
 }
@@ -1955,7 +1956,7 @@ NODE_DEFINE(MxHextileNormalMapNode)
   SOCKET_IN_VECTOR(tangent, "Tangent", zero_float3(), SocketType::LINK_TANGENT);
   SOCKET_IN_VECTOR(bitangent, "Bitangent", zero_float3());
 
-  SOCKET_OUT_NORMAL(normal_out, "Normal");
+  SOCKET_OUT_NORMAL(normal, "Normal");
 
   return type;
 }
@@ -2024,7 +2025,7 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
   SVMNodeMxHextile data = {};
   data.is_normal_map = normal_map ? 1u : 0u;
 
-  const bool has_image = !node->get_filename().empty() && !node->handle.empty();
+  const bool has_image = !node->filename.empty() && !node->handle.empty();
   data.has_image = has_image ? 1 : 0;
   data.id = has_image ? node->handle.kernel_id() : -1;
 
@@ -2035,9 +2036,8 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
       flags |= NODE_IMAGE_COMPRESS_AS_SRGB;
     }
     if (!normal_map && !node->output("Alpha")->links.empty()) {
-      const ImageAlphaType alpha_type = node->get_alpha_type();
-      const bool unassociate_alpha = !(ColorSpaceManager::colorspace_is_data(
-                                           node->get_colorspace()) ||
+      const ImageAlphaType alpha_type = node->alpha_type;
+      const bool unassociate_alpha = !(ColorSpaceManager::colorspace_is_data(node->colorspace) ||
                                        alpha_type == IMAGE_ALPHA_CHANNEL_PACKED ||
                                        alpha_type == IMAGE_ALPHA_IGNORE);
       if (unassociate_alpha) {
@@ -2047,10 +2047,10 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
   }
   data.image_flags = uint8_t(flags);
 
-  const float2 tiling = node->get_tiling();
-  const float2 rotation_range = node->get_rotationrange();
-  const float2 scale_range = node->get_scalerange();
-  const float2 offset_range = node->get_offsetrange();
+  const float2 tiling = node->tiling;
+  const float2 rotation_range = node->rotationrange;
+  const float2 scale_range = node->scalerange;
+  const float2 offset_range = node->offsetrange;
   data.tiling_x = tiling.x;
   data.tiling_y = tiling.y;
   data.rotation_min = rotation_range.x;
@@ -2060,11 +2060,11 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
   data.offset_min = offset_range.x;
   data.offset_max = offset_range.y;
 
-  const float3 default_value = node->get_default_value();
+  const float3 default_value = node->default_value;
   data.default_x = default_value.x;
   data.default_y = default_value.y;
   data.default_z = default_value.z;
-  data.default_w = node->get_default_alpha();
+  data.default_w = node->default_alpha;
 
   data.coord = compiler.input_float3("Texcoord");
   data.rotation = compiler.input_float("Rotation");
@@ -2080,7 +2080,7 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
     data.luma_z = 0.0f;
     data.falloff_contrast = zero;
     data.strength = compiler.input_float("Strength");
-    data.flip_g = node->get_flip_g() ? 1 : 0;
+    data.flip_g = node->flip_g ? 1 : 0;
     data.normal = compiler.input_float3("Normal");
     data.tangent = compiler.input_float3("Tangent");
     data.has_bitangent = node->input("Bitangent")->link ? 1 : 0;
@@ -2089,7 +2089,7 @@ static void mx_compile_hextile(SVMCompiler &compiler, MxHextileNode *node, const
     data.alpha_offset = SVM_STACK_INVALID;
   }
   else {
-    const float3 luma = node->get_lumacoeffs();
+    const float3 luma = node->lumacoeffs;
     data.luma_x = luma.x;
     data.luma_y = luma.y;
     data.luma_z = luma.z;
