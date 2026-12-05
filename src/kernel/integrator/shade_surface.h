@@ -579,14 +579,6 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   if (label & LABEL_TRANSPARENT) {
     /* Only need to modify start distance for transparent. */
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = intersection_t_offset(sd->ray_length);
-#ifdef __DEEP_OUTPUT__
-    /* The camera path goes on through: its deep sample here doesn't end it. */
-    if (INTEGRATOR_STATE(state, path, bounce) == 0) {
-      film_deep_pass_through(kg,
-                             INTEGRATOR_STATE(state, path, deep_slot),
-                             INTEGRATOR_STATE(state, path, deep_weight));
-    }
-#endif
   }
   else {
     /* Setup ray with changed origin and direction. */
@@ -607,6 +599,21 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   /* Update throughput. */
   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
+#ifdef __DEEP_OUTPUT__
+  if ((label & LABEL_TRANSPARENT) && kernel_data.film.use_deep_output &&
+      INTEGRATOR_STATE(state, path, bounce) == 0)
+  {
+    /* The transparent closure is picked by sample weight, not by transparency, and the throughput
+     * makes up the difference: the path goes on with the share of its deep weight its throughput
+     * kept, and the sample here keeps the rest. Per path the stops then add up to one minus the
+     * throughput that reaches a transparent background, which is the colour pass's alpha. */
+    const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+    const float weight = INTEGRATOR_STATE(state, path, deep_weight) *
+                         safe_divide(average(throughput * bsdf_weight), average(throughput));
+    film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot), weight);
+    INTEGRATOR_STATE_WRITE(state, path, deep_weight) = weight;
+  }
+#endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {

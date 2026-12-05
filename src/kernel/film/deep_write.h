@@ -22,13 +22,14 @@ CCL_NAMESPACE_BEGIN
  * including the surfaces behind transparent ones). The path remembers that sample (its slot,
  * path / shadow_path deep_slot), and every light contribution it adds to the combined pass is
  * also added to the sample's RGB: each deep sample carries the light of the paths that hit it,
- * not the pixel's mixed colour. `stop` counts the paths that ended there, and the output driver
- * turns stop / light per depth into deep alpha and colour (DeepOutputDriver).
+ * not the pixel's mixed colour. `stop` sums the deep weight of the paths that ended there, and the
+ * output driver turns stop / light per depth into deep alpha and colour (DeepOutputDriver).
  *
- * A path stops with its deep weight (path deep_weight, 1 from the camera): a surface takes all of
- * it back when the path carries on through it transparently, a volume segment keeps its opacity's
- * share, and a path going on through a volume keeps the share its throughput kept, so the stops of
- * the paths add up to the pixel's coverage whether a volume is crossed or scattered in.
+ * A path stops with its deep weight (path deep_weight, 1 from the camera): a surface it goes on
+ * through transparently keeps all of it but the weight the path carries on with, which follows the
+ * path's throughput as the colour pass's alpha does; a volume segment keeps its opacity's share,
+ * and a path going on through a volume keeps the share its throughput kept. So the stops of the
+ * paths add up to the pixel's coverage whether a volume is crossed or scattered in.
  * \{ */
 
 #ifdef __DEEP_OUTPUT__
@@ -231,7 +232,8 @@ ccl_device_inline void film_deep_add_light(KernelGlobals kg,
   atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_B], rgb.z);
 }
 
-/* The path carried on through the sample's surface (a transparent bounce): it didn't end there. */
+/* The path carried on through the sample's surface (a transparent bounce) with deep weight
+ * `weight`: the sample's stop gives that much back. */
 ccl_device_inline void film_deep_pass_through(KernelGlobals kg,
                                               const uint32_t slot,
                                               const float weight)
@@ -241,7 +243,6 @@ ccl_device_inline void film_deep_pass_through(KernelGlobals kg,
   }
   ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
   if (deep_samples) {
-    /* Take back this path's stop; other paths may share the sample. */
     atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_STOP], -weight);
   }
 }
