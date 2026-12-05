@@ -919,6 +919,10 @@ void ObjectManager::device_update(Device *device,
       }
     });
 
+    /* Without a background light no object is the world. Left at 0, the first object would be
+     * taken for it, and a heterogeneous volume there would be integrated as homogeneous. */
+    dscene->data.background.object_index = OBJECT_NONE;
+
     int index = 0;
     for (Object *object : scene->objects) {
       object->index = index++;
