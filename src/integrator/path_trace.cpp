@@ -63,6 +63,10 @@ PathTrace::PathTrace(Device *device,
   work_balance_do_initial(work_balance_infos_);
 
   render_scheduler.set_need_schedule_rebalance(path_trace_works_.size() > 1);
+
+  /* Made here rather than by the render thread, since the Hydra thread reads it for the render
+   * stats while a render runs. */
+  deep_output_driver_ = make_unique<DeepOutputDriver>(device_);
 }
 
 PathTrace::~PathTrace()
@@ -870,9 +874,9 @@ void PathTrace::rebalance(const RenderWork &render_work)
 
 void PathTrace::sync_deep_output_buffers()
 {
-  /* Film use_deep_output alone switches deep output on: the driver is created and sized here, on
-   * the render thread, since the kernel may be reading its buffers whenever the host thread could
-   * otherwise reach it. */
+  /* Film use_deep_output alone switches deep output on: the driver is sized here, on the render
+   * thread, since the kernel may be reading its buffers whenever the host thread could otherwise
+   * reach it. */
   const KernelFilm &kfilm = device_scene_->data.film;
   if (!kfilm.use_deep_output) {
     if (deep_output_driver_ && deep_output_driver_->is_enabled()) {
@@ -881,8 +885,10 @@ void PathTrace::sync_deep_output_buffers()
     return;
   }
   if (!deep_output_driver_) {
+    /* Only after set_deep_output_driver(nullptr): the constructor makes one. */
     deep_output_driver_ = make_unique<DeepOutputDriver>(device_);
   }
+  deep_output_driver_->set_merge_threshold(kfilm.deep_merge_threshold);
   const int max_samples = max(kfilm.deep_max_samples, 1);
   const int stride = kfilm.deep_stride;
   if (!deep_output_driver_->is_enabled() ||

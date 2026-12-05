@@ -148,8 +148,11 @@ film_write_deep_sample_transparent(KernelGlobals kg,
       deep_samples[slot + DEEP_SLOT_Z] = z;
     }
     else {
-      /* Full: join the nearest published depth (volumes prefer volumes). */
+      /* Full: join the nearest published depth, volumes preferring volumes and then each object
+       * its own samples, so a slot's id only covers another object's paths when that object has
+       * no slot left (a slot has no room to count each object's stops). */
       atomic_fetch_and_add_uint32(&sample_counts[pixel_index], (uint32_t)-1);
+      int best_rank = 4;
       float best = FLT_MAX;
       for (uint32_t i = 0; i < max_samples; i++) {
         const ccl_global float *s = deep_samples + (base + i) * stride;
@@ -158,8 +161,11 @@ film_write_deep_sample_transparent(KernelGlobals kg,
           continue;
         }
         const bool svolume = s[DEEP_SLOT_Z_BACK] > sz + 1e-6f;
-        const float d = fabsf(sz - z) + (svolume != volume ? 1e30f : 0.0f);
-        if (d < best) {
+        const bool sobject = !full || __float_as_uint(s[DEEP_SLOT_OBJECT]) == (uint)object;
+        const int rank = (svolume != volume ? 2 : 0) + (sobject ? 0 : 1);
+        const float d = fabsf(sz - z);
+        if (rank < best_rank || (rank == best_rank && d < best)) {
+          best_rank = rank;
           best = d;
           slot = (uint32_t)((base + i) * stride);
         }

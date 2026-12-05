@@ -836,11 +836,6 @@ struct VolumeIntegrateState {
 
   /* Ratio tracking estimator of the volume transmittance, with MIS applied. */
   float transmittance;
-#  ifdef __DEEP_OUTPUT__
-  /* Ratio tracking estimator of the physical transmittance, without the scatter probabilities
-   * above, for the opacity of a deep volume sample. */
-  float deep_transmittance;
-#  endif
   /* Current sample position. */
   float t;
   /* Majorant optical depth until now. */
@@ -1439,9 +1434,6 @@ ccl_device void volume_integrate_step_scattering(
   /* Null scattering coefficients. */
   float majorant;
   const Spectrum sigma_n = volume_null_event_coefficients(coeff.sigma_t, sigma_max, majorant);
-#  ifdef __DEEP_OUTPUT__
-  vstate.deep_transmittance *= saturatef(1.0f - average(coeff.sigma_t) / sigma_max);
-#  endif
   if (majorant != sigma_max) {
     /* Standard null scattering uses the majorant as the rate parameter for distance sampling, thus
      * the MC estimator is
@@ -1617,9 +1609,6 @@ ccl_device_inline void volume_integrate_state_init(KernelGlobals kg,
   vstate.equiangular_pdf = 0.0f;
   vstate.sigma_max = 0.0f;
   vstate.transmittance = 1.0f;
-#  ifdef __DEEP_OUTPUT__
-  vstate.deep_transmittance = 1.0f;
-#  endif
   vstate.t = tmin;
   vstate.optical_depth = 0.0f;
   vstate.step = 0;
@@ -1742,6 +1731,59 @@ ccl_device_inline void volume_write_deep_segment(KernelGlobals kg,
       alpha * INTEGRATOR_STATE(state, path, deep_weight),
       z_front,
       z_back);
+}
+
+/* The transmittance of the camera ray through the volume, from the first to the last octree
+ * segment that can hold density (t_front, t_back; t_front < 0 when none can). Marched on its own
+ * rather than taken from the path's tracking, which stops where the path scatters or is
+ * terminated and would leave the deep sample too transparent. */
+ccl_device_inline float volume_deep_transmittance_null_scattering(
+    KernelGlobals kg,
+    const IntegratorState state,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    RNGState rng_state,
+    ccl_private float *t_front,
+    ccl_private float *t_back)
+{
+  *t_front = -1.0f;
+  *t_back = -1.0f;
+  path_state_rng_scramble(&rng_state, 0x5d1c7a3b);
+
+  OctreeTracing octree(ray->tmin);
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if (!volume_octree_setup<false>(
+          kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+  {
+    return 1.0f;
+  }
+
+  Spectrum transmittance = one_spectrum();
+  for (int segment = 0; segment < VOLUME_MAX_STEPS; segment++) {
+    if (octree.sigma.max > 0.0f && !octree.t.is_empty()) {
+      if (*t_front < 0.0f) {
+        *t_front = octree.t.min;
+      }
+      *t_back = octree.t.max;
+      transmittance *= volume_transmittance<false>(kg,
+                                                   state,
+                                                   ray,
+                                                   sd,
+                                                   octree.sigma.range(),
+                                                   octree.t,
+                                                   &rng_state,
+                                                   path_visibility,
+                                                   path_flag);
+    }
+    rng_state.rng_offset += PRNG_BOUNCE_NUM;
+    if (!volume_octree_advance<false>(
+            kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+    {
+      break;
+    }
+  }
+  return saturatef(average(transmittance));
 }
 #  endif
 
@@ -1888,6 +1930,18 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
     ccl_private VolumeIntegrateState &vstate,
     ccl_private VolumeIntegrateResult &result)
 {
+#  ifdef __DEEP_OUTPUT__
+  /* The volume is one deep sample. Marched before the path's tracking, which shades sd after. */
+  const bool write_deep = kernel_data.film.use_deep_output &&
+                          (INTEGRATOR_STATE(state, path, bounce) == 0);
+  float deep_t_front = -1.0f;
+  float deep_t_back = -1.0f;
+  const float deep_transmittance =
+      write_deep ? volume_deep_transmittance_null_scattering(
+                       kg, state, ray, sd, rng_state, &deep_t_front, &deep_t_back) :
+                   1.0f;
+#  endif
+
   OctreeTracing octree(ray->tmin);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
@@ -1910,45 +1964,21 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   volume_equiangular_transmittance(
       kg, state, ray, octree.sigma, octree.t, sd, &rng_state, vstate, result);
 
-#  ifdef __DEEP_OUTPUT__
-  /* The volume is one deep sample, from the first to the last octree segment that can hold
-   * density, with the opacity ratio tracking found over it (up to where tracking stopped). */
-  const bool write_deep = kernel_data.film.use_deep_output &&
-                          (INTEGRATOR_STATE(state, path, bounce) == 0);
-  float deep_t_front = -1.0f;
-  float deep_t_back = -1.0f;
-  bool deep_stopped = false;
-#  endif
-
   while (volume_integrate_advance(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree, vstate, result))
   {
     const float sigma_max = octree.sigma.max * vstate.majorant_scale;
     volume_integrate_step_scattering(kg, state, ray, sigma_max, sd, vstate, result, reservoir);
 
-#  ifdef __DEEP_OUTPUT__
-    if (write_deep && octree.sigma.max > 0.0f) {
-      if (deep_t_front < 0.0f) {
-        deep_t_front = octree.t.min;
-      }
-      deep_t_back = octree.t.max;
-    }
-#  endif
-
     if (volume_integrate_should_stop(result)) {
-#  ifdef __DEEP_OUTPUT__
-      deep_stopped = true;
-#  endif
       break;
     }
   }
 
 #  ifdef __DEEP_OUTPUT__
   if (write_deep && deep_t_front >= 0.0f) {
-    /* A path that stopped tracking early (it scattered) still reaches to the end of the ray. */
-    const float t_back = deep_stopped ? ray->tmax : deep_t_back;
     volume_write_deep_segment(
-        kg, state, ray, sd->object, 1.0f - vstate.deep_transmittance, deep_t_front, t_back);
+        kg, state, ray, sd->object, 1.0f - deep_transmittance, deep_t_front, deep_t_back);
   }
 #  endif
 
@@ -2225,6 +2255,45 @@ ccl_device void volume_shadow_ray_marching(KernelGlobals kg,
   *throughput = tp;
 }
 
+#  ifdef __DEEP_OUTPUT__
+/* The transmittance of the camera ray through the volume over the steps the path takes, from the
+ * first to the last step with any opacity (t_front, t_back; t_front < 0 when none has). Marched to
+ * the end of the ray, not just to where the path scatters. */
+ccl_device_inline float volume_deep_transmittance_ray_marching(
+    KernelGlobals kg,
+    const IntegratorState state,
+    const ccl_private Ray *ccl_restrict ray,
+    ccl_private ShaderData *ccl_restrict sd,
+    const ccl_private RNGState *ccl_restrict rng_state,
+    const float object_step_size,
+    ccl_private float *t_front,
+    ccl_private float *t_back)
+{
+  *t_front = -1.0f;
+  *t_back = -1.0f;
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+
+  VolumeStep vstep;
+  volume_step_init<false>(kg, rng_state, object_step_size, ray->tmin, ray->tmax, &vstep);
+
+  Spectrum optical_depth = zero_spectrum();
+  for (int step = 0; volume_ray_marching_advance(step, ray, &sd->P, vstep); step++) {
+    const Spectrum sigma_t = volume_shader_eval_extinction<false>(
+        kg, state, sd, path_visibility, path_flag);
+    const float dt = vstep.t.length();
+    if (average(volume_color_transmittance(sigma_t, dt)) < 1.0f - 1e-6f) {
+      if (*t_front < 0.0f) {
+        *t_front = vstep.t.min;
+      }
+      *t_back = vstep.t.max;
+      optical_depth += sigma_t * dt;
+    }
+  }
+  return saturatef(average(exp(-optical_depth)));
+}
+#  endif
+
 struct VolumeRayMarchingState {
   /* Random numbers for scattering. */
   float rscatter;
@@ -2430,13 +2499,16 @@ ccl_device_forceinline void volume_integrate_ray_marching(
                                  throughput;
   result.indirect_throughput = throughput;
 #  ifdef __DEEP_OUTPUT__
-  /* The volume is one deep sample, from the first to the last step with any opacity. */
+  /* The volume is one deep sample. Marched before the path's own steps, which shade sd after. */
   const bool write_deep = kernel_data.film.use_deep_output &&
                           (INTEGRATOR_STATE(state, path, bounce) == 0);
-  float deep_transmittance = 1.0f;
   float deep_t_front = -1.0f;
   float deep_t_back = -1.0f;
-  bool deep_stopped = false;
+  const float deep_transmittance =
+      write_deep ?
+          volume_deep_transmittance_ray_marching(
+              kg, state, ray, sd, rng_state, object_step_size, &deep_t_front, &deep_t_back) :
+          1.0f;
 #  endif
 
   /* Equiangular sampling: compute distance and PDF in advance. */
@@ -2478,19 +2550,6 @@ ccl_device_forceinline void volume_integrate_ray_marching(
         }
       }
 
-#  ifdef __DEEP_OUTPUT__
-      if (write_deep) {
-        const float step_transmittance = saturatef(average(transmittance));
-        if (step_transmittance < 1.0f - 1e-6f) {
-          if (deep_t_front < 0.0f) {
-            deep_t_front = vstep.t.min;
-          }
-          deep_t_back = vstep.t.max;
-          deep_transmittance *= step_transmittance;
-        }
-      }
-#  endif
-
       if (closure_flag & SD_SCATTER) {
 #  ifdef __DENOISING_FEATURES__
         /* Accumulate albedo for denoising features. */
@@ -2511,9 +2570,6 @@ ccl_device_forceinline void volume_integrate_ray_marching(
       }
 
       if (volume_integrate_should_stop(result)) {
-#  ifdef __DEEP_OUTPUT__
-        deep_stopped = true;
-#  endif
         break;
       }
     }
@@ -2521,13 +2577,8 @@ ccl_device_forceinline void volume_integrate_ray_marching(
 
 #  ifdef __DEEP_OUTPUT__
   if (write_deep && deep_t_front >= 0.0f) {
-    volume_write_deep_segment(kg,
-                              state,
-                              ray,
-                              sd->object,
-                              1.0f - deep_transmittance,
-                              deep_t_front,
-                              deep_stopped ? ray->tmax : deep_t_back);
+    volume_write_deep_segment(
+        kg, state, ray, sd->object, 1.0f - deep_transmittance, deep_t_front, deep_t_back);
   }
 #  endif
 

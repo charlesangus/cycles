@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <new>
+#include <utility>
 
 CCL_NAMESPACE_BEGIN
 
@@ -143,6 +144,10 @@ void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
     return;
   }
 
+  /* The stops of each object in the merged sample being built, so the object with the most stops
+   * over all the samples merged in gives its id, not the last one to outweigh the running total.
+   */
+  vector<std::pair<uint32_t, float>> object_stops;
   size_t w = 0;
   for (size_t r = 0; r < samples.size(); r++) {
     const DeepSampleData cur = samples[r];
@@ -153,8 +158,25 @@ void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
       const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
                                        std::abs(cur.z - prev.z) < depth_merge_threshold_;
       if (prev_volume == cur_volume && close) {
-        if (cur.stop > prev.stop) {
-          prev.object = cur.object;
+        bool found = false;
+        for (std::pair<uint32_t, float> &entry : object_stops) {
+          if (entry.first == cur.object) {
+            entry.second += cur.stop;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          object_stops.emplace_back(cur.object, cur.stop);
+        }
+        /* Ties keep the front-most object. */
+        float best_stop = object_stops[0].second;
+        prev.object = object_stops[0].first;
+        for (const std::pair<uint32_t, float> &entry : object_stops) {
+          if (entry.second > best_stop) {
+            best_stop = entry.second;
+            prev.object = entry.first;
+          }
         }
         prev.r += cur.r;
         prev.g += cur.g;
@@ -165,6 +187,8 @@ void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
         continue;
       }
     }
+    object_stops.clear();
+    object_stops.emplace_back(cur.object, cur.stop);
     samples[w++] = cur;
   }
   samples.resize(w);

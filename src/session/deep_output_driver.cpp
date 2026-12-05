@@ -514,6 +514,9 @@ void DeepOutputDriver::set_enabled(bool enabled)
 
 void DeepOutputDriver::set_merge_threshold(float threshold)
 {
+  if (threshold == merge_threshold_) {
+    return;
+  }
   merge_threshold_ = threshold;
   processed_cache_.reset();
   deep_buffers_processed_ = false;
