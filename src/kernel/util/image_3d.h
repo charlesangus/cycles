@@ -209,8 +209,10 @@ ccl_device float4 kernel_image_interp_3d(KernelGlobals kg,
 {
 #ifdef WITH_NANOVDB
   const ccl_global KernelImageTexture &tex = kernel_data_fetch(image_textures, image_texture_id);
+  /* A grid that failed to load has no image: read as empty space, not as the missing-image
+   * colour, which would fill the volume's bounds. */
   if (tex.image_info_id == KERNEL_IMAGE_NONE) {
-    return IMAGE_MISSING_RGBA;
+    return zero_float4();
   }
   const ccl_global KernelImageInfo &info = kernel_data_fetch(image_info, tex.image_info_id);
 

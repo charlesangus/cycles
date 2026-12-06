@@ -135,9 +135,8 @@ void MarkRprimsDirty(HdRenderIndex *index, const HdDirtyBits bits)
   for (const SdfPath &id : index->GetRprimIds()) {
     entries.emplace_back(id, locators);
   }
-  if (!entries.empty()) {
-    resync->DirtyPrims(entries);
-  }
+  resync->DirtyPrims(entries);
+  return dirtied;
 }
 
 void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
@@ -156,16 +155,16 @@ void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
       entries.emplace_back(id, locators);
     }
   }
-  if (!entries.empty()) {
-    resync->DirtyPrims(entries);
-  }
+  resync->DirtyPrims(entries);
+  return dirtied;
 }
 
-void MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
+SdfPathVector MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
 {
+  SdfPathVector dirtied;
   ResyncSceneIndex *const resync = FindResyncSceneIndex(index);
   if (!resync || fields.empty()) {
-    return;
+    return dirtied;
   }
   const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
   HdSceneIndexObserver::DirtiedPrimEntries entries;
@@ -175,7 +174,11 @@ void MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
         terminal->GetPrim(id).primType, HdField::DirtyParams, &locators);
     if (!locators.IsEmpty()) {
       entries.emplace_back(id, locators);
+      dirtied.push_back(id);
     }
+  }
+  if (dirtied.empty()) {
+    return dirtied;
   }
   HdDataSourceLocatorSet volumeLocators;
   HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(
@@ -185,9 +188,8 @@ void MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
       entries.emplace_back(id, volumeLocators);
     }
   }
-  if (!entries.empty()) {
-    resync->DirtyPrims(entries);
-  }
+  resync->DirtyPrims(entries);
+  return dirtied;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

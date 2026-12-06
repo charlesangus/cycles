@@ -25,6 +25,12 @@ class HdCyclesVolume final : public HdCyclesGeometry<PXR_NS::HdVolume, CCL_NS::V
     return _velocityField;
   }
 
+  /* The field the velocity binds, as the volume last synced. */
+  const PXR_NS::SdfPath &GetVelocityField() const
+  {
+    return _velocityFieldPath;
+  }
+
   /* Whether the Cycles volume moves by its velocity. The caller holds the scene lock. */
   bool CarriesMotion() const;
 
@@ -40,6 +46,7 @@ class HdCyclesVolume final : public HdCyclesGeometry<PXR_NS::HdVolume, CCL_NS::V
                 bool &rebuild) override;
 
   bool _velocityField = false;
+  PXR_NS::SdfPath _velocityFieldPath;
   double _velocityTimeCodesPerSecond = 0.0;
 };
 

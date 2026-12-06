@@ -35,6 +35,7 @@
 #include <pxr/imaging/hd/sceneGlobalsSchema.h>
 #include <pxr/imaging/hd/tokens.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -144,12 +145,22 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 
   /* A field whose grid failed to load is read again at the next sync: converging first would
    * keep the volume without it. */
+  _renderParam->CountFieldRetryPass();
   const SdfPathVector fieldRetries = _renderParam->TakeFieldRetries();
   if (!fieldRetries.empty()) {
-    MarkFieldsDirty(GetRenderIndex(), fieldRetries);
-    _resyncPending = true;
-    ResetConverged();
-    return;
+    const SdfPathVector dirtied = MarkFieldsDirty(GetRenderIndex(), fieldRetries);
+    SdfPathVector undirtied;
+    for (const SdfPath &field : fieldRetries) {
+      if (std::find(dirtied.begin(), dirtied.end(), field) == dirtied.end()) {
+        undirtied.push_back(field);
+      }
+    }
+    _renderParam->EndFieldRetries(undirtied);
+    if (!dirtied.empty()) {
+      _resyncPending = true;
+      ResetConverged();
+      return;
+    }
   }
 
   if (scene->mutex.try_lock()) {
@@ -456,7 +467,9 @@ HdCyclesResetRecord HdCyclesRenderPass::ResetRecord(const bool motionBlur) const
   bool rateFromVolume = false;
   for (const SdfPath &id : index->GetRprimIds()) {
     const auto *const volume = dynamic_cast<const HdCyclesVolume *>(index->GetRprim(id));
-    if (!volume || !volume->HasVelocityField()) {
+    if (!volume || !volume->HasVelocityField() ||
+        _renderParam->FieldMissing(volume->GetVelocityField()))
+    {
       continue;
     }
     ++record.volumesWithVelocityField;

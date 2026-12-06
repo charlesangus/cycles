@@ -61,6 +61,7 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
     }
 
     _velocityField = false;
+    _velocityFieldPath = SdfPath();
     for (const TfToken &fieldName : bindings.GetVolumeFieldBindingNames()) {
       auto pathDs = bindings.GetVolumeFieldBinding(fieldName);
       if (!pathDs) {
@@ -92,6 +93,7 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
         else if (name == Attribute::standard_name(ATTR_STD_VOLUME_VELOCITY)) {
           std = ATTR_STD_VOLUME_VELOCITY;
           _velocityField = true;
+          _velocityFieldPath = fieldId;
         }
 
         // Skip attributes that are not needed

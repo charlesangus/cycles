@@ -450,6 +450,7 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
   const HdCyclesResetRecord record = _renderParam->GetResetRecord();
   const std::vector<std::string> failures = _renderParam->GetFieldLoadFailures();
   const std::vector<std::string> recovered = _renderParam->GetFieldLoadFailuresRecovered();
+  const std::vector<std::string> absent = _renderParam->GetFieldsAbsent();
 
   /* What the last reset rendered, so that a host can tell a converged frame of the scene it asked
    * for from one rendered without what it asked for. */
@@ -475,6 +476,7 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"fieldLoadFailuresRecovered",
            VtValue(VtStringArray(recovered.begin(), recovered.end()))},
           {"fieldLoadRetryPending", VtValue(_renderParam->FieldRetryPending())},
+          {"fieldsAbsent", VtValue(VtStringArray(absent.begin(), absent.end()))},
           {"aovNames", VtValue(HdCyclesAovNames())}};
 }
 
@@ -605,6 +607,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     session->params.sample_subset_length = Integrator::MAX_SAMPLES;
     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
     ++_settingsVersion;
+  }
+  else if (key == HdCyclesRenderSettingsTokens->testFieldLoadFailures) {
+    _renderParam->SetTestFieldLoadFailures(
+        VtValue::Cast<std::string>(value).GetWithDefault(std::string()));
   }
   else if (key == HdCyclesRenderSettingsTokens->matchLightLevels) {
     const bool match = value.IsEmpty() ? true :

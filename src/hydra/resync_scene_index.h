@@ -33,7 +33,9 @@ void MarkRprimsDirty(PXR_NS::HdRenderIndex *index, PXR_NS::HdDirtyBits bits);
  * Cycles' subdivision settings change, the same way and with the same restriction. */
 void MarkSubdivisionMeshesDirty(PXR_NS::HdRenderIndex *index);
 
-/* The fields sync again, reading their grids anew, and the volumes bind what they read. */
-void MarkFieldsDirty(PXR_NS::HdRenderIndex *index, const PXR_NS::SdfPathVector &fields);
+/* The fields sync again, reading their grids anew, and the volumes bind what they read. Returns
+ * the fields it dirtied: none without the resync scene index. */
+PXR_NS::SdfPathVector MarkFieldsDirty(PXR_NS::HdRenderIndex *index,
+                                      const PXR_NS::SdfPathVector &fields);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

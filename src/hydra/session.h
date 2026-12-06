@@ -71,6 +71,8 @@ struct HdCyclesResetRecord {
   bool motionBlur = false;
   /* The rate the volumes carrying velocity scaled it by, or the scene's when none does. */
   double timeCodesPerSecond = 0.0;
+  /* Volumes whose velocity field is bound and was not found absent or failed to load: a grid
+   * that is not there is reported as such, not as a volume that did not move. */
   int volumesWithVelocityField = 0;
   int volumesWithMotion = 0;
 };
@@ -207,14 +209,24 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    * load a later sync replaced are dropped. */
   uint64_t BeginFieldLoad(const PXR_NS::SdfPath &field);
 
-  /* An empty failure is a grid that loaded, or one the file has no such grid for, or no such file:
-   * a volume empty by its data, not by a failed read. */
-  void EndFieldLoad(const PXR_NS::SdfPath &field, uint64_t load, const std::string &failure);
+  /* A failure is a read that went wrong; an absence is a file or grid that is not there, which
+   * renders the volume without the grid as its data says, and is not read again. Both empty is a
+   * grid that loaded. */
+  void EndFieldLoad(const PXR_NS::SdfPath &field,
+                    uint64_t load,
+                    const std::string &failure,
+                    const std::string &absence);
 
   void ForgetField(const PXR_NS::SdfPath &field);
 
   /* "<field path>: <failure>" for each field whose latest load failed. */
   std::vector<std::string> GetFieldLoadFailures() const;
+
+  /* "<field path>: <absence>" for each field whose latest load found no file or no grid. */
+  std::vector<std::string> GetFieldsAbsent() const;
+
+  /* Whether the field's latest load failed or found nothing to read. */
+  bool FieldMissing(const PXR_NS::SdfPath &field) const;
 
   /* "<field path>: <failure>" for each failure a later load of its field recovered from, since
    * the session began. */
@@ -222,6 +234,21 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   /* The fields due to be read again, which are then no longer due. */
   PXR_NS::SdfPathVector TakeFieldRetries();
+
+  /* Ends the retries of fields taken that nothing could dirty: their failure stands. */
+  void EndFieldRetries(const PXR_NS::SdfPathVector &fields);
+
+  /* Called once a render pass. A field taken for a retry syncs at the next pass; one that has not
+   * begun a load a few passes on never will, and its failure stands rather than holding back
+   * convergence for good. */
+  void CountFieldRetryPass();
+
+  /* "<grid name>:<count>" fails the first <count> reads of grids of that name in this session, as
+   * a read may fail under load. Set before the fields sync, on the thread that syncs them. */
+  void SetTestFieldLoadFailures(const std::string &spec);
+
+  /* Whether the test spec fails this read of a grid of that name. */
+  bool TestFieldLoadFails(const std::string &gridName);
 
   /* Whether a failed field is due to be read again or is being read again: a frame converged
    * before then lacks its grid. */
@@ -267,14 +294,18 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     uint64_t load = 0;
     bool loading = false;
     std::string failure;
+    std::string absence;
     int failedLoads = 0;
     bool retryDue = false;
     bool retrying = false;
+    int retryPasses = 0;
   };
   mutable CCL_NS::thread_mutex _fieldMutex;
   uint64_t _fieldLoads = 0;
   std::map<PXR_NS::SdfPath, FieldLoad> _fieldLoadsByPath;
   std::vector<std::string> _fieldLoadFailuresRecovered;
+  std::string _testFieldLoadFailures;
+  int _testFieldLoadsFailed = 0;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
