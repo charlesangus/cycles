@@ -13,6 +13,8 @@
 #include "hydra/render_delegate.h"
 #include "hydra/resync_scene_index.h"
 #include "hydra/session.h"
+#include "hydra/util.h"
+#include "hydra/volume.h"
 
 #ifdef WITH_HYDRA_DISPLAY_DRIVER
 #  include "hydra/display_driver.h"
@@ -69,7 +71,7 @@ bool HdCyclesRenderPass::IsConverged() const
 {
   /* The buffers hold the latest scene only once the render of the latest reset finished into
    * them: a render a reset cut short may still mark them converged. */
-  if (_resyncPending ||
+  if (_resyncPending || _renderParam->FieldRetryPending() ||
       _renderParam->resetsConverged.load() != _renderParam->session->get_reset_requests())
   {
     return false;
@@ -131,6 +133,16 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
 
   /* Rendering the rprims _Sync found stale would converge on them. */
   if (ResyncRprims()) {
+    _resyncPending = true;
+    ResetConverged();
+    return;
+  }
+
+  /* A field whose grid failed to load is read again at the next sync: converging first would
+   * keep the volume without it. */
+  const SdfPathVector fieldRetries = _renderParam->TakeFieldRetries();
+  if (!fieldRetries.empty()) {
+    MarkFieldsDirty(GetRenderIndex(), fieldRetries);
     _resyncPending = true;
     ResetConverged();
     return;
@@ -279,6 +291,7 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       buffer_params.height = buffer_params.window_height;
 
       session->reset(session->params, buffer_params);
+      _renderParam->SetResetRecord(ResetRecord(motionBlur));
 
       // After the reset, which waits for the render under way, so that its last write cannot mark
       // the buffers converged again
@@ -421,6 +434,33 @@ bool HdCyclesRenderPass::SetMotionBlur(Scene *scene, const HdCamera *camera) con
 
 /* Hydra syncs the rprims right after the render pass, where a scene index notice must not reach
  * it, so the rprims _Sync finds stale are dirtied here and sync on the next pass. */
+HdCyclesResetRecord HdCyclesRenderPass::ResetRecord(const bool motionBlur) const
+{
+  HdCyclesResetRecord record;
+  record.reset = _renderParam->session->get_reset_requests();
+  record.motionShutterOpen = _renderParam->GetMotionShutterOpen();
+  record.motionShutterClose = _renderParam->GetMotionShutterClose();
+  record.motionBlur = motionBlur;
+  HdRenderIndex *const index = GetRenderIndex();
+  record.timeCodesPerSecond = GetTimeCodesPerSecond(*index);
+  bool rateFromVolume = false;
+  for (const SdfPath &id : index->GetRprimIds()) {
+    const auto *const volume = dynamic_cast<const HdCyclesVolume *>(index->GetRprim(id));
+    if (!volume || !volume->HasVelocityField()) {
+      continue;
+    }
+    ++record.volumesWithVelocityField;
+    if (volume->CarriesMotion()) {
+      ++record.volumesWithMotion;
+      if (!rateFromVolume) {
+        record.timeCodesPerSecond = volume->GetVelocityTimeCodesPerSecond();
+        rateFromVolume = true;
+      }
+    }
+  }
+  return record;
+}
+
 bool HdCyclesRenderPass::ResyncRprims()
 {
   if (_resyncBits == HdChangeTracker::Clean && !_resyncMeshTopology) {

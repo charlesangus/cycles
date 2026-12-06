@@ -98,11 +98,16 @@ void PopulatePointMotion(Geometry *geom,
 
 double GetTimeCodesPerSecond(HdSceneDelegate *delegate)
 {
-  const double fallback = 24.0;
   if (!delegate) {
-    return fallback;
+    return 24.0;
   }
-  HdSceneIndexBaseRefPtr si = delegate->GetRenderIndex().GetTerminalSceneIndex();
+  return GetTimeCodesPerSecond(delegate->GetRenderIndex());
+}
+
+double GetTimeCodesPerSecond(const HdRenderIndex &index)
+{
+  const double fallback = 24.0;
+  HdSceneIndexBaseRefPtr si = index.GetTerminalSceneIndex();
   if (!si) {
     return fallback;
   }

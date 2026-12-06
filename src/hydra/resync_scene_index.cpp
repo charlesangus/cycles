@@ -7,6 +7,7 @@
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/dirtyBitsTranslator.h>
+#include <pxr/imaging/hd/field.h>
 #include <pxr/imaging/hd/filteringSceneIndex.h>
 #include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
@@ -153,6 +154,35 @@ void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
   for (const SdfPath &id : index->GetRprimIds()) {
     if (HasSubdivisionScheme(terminal->GetPrim(id))) {
       entries.emplace_back(id, locators);
+    }
+  }
+  if (!entries.empty()) {
+    resync->DirtyPrims(entries);
+  }
+}
+
+void MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
+{
+  ResyncSceneIndex *const resync = FindResyncSceneIndex(index);
+  if (!resync || fields.empty()) {
+    return;
+  }
+  const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
+  HdSceneIndexObserver::DirtiedPrimEntries entries;
+  for (const SdfPath &id : fields) {
+    HdDataSourceLocatorSet locators;
+    HdDirtyBitsTranslator::BprimDirtyBitsToLocatorSet(
+        terminal->GetPrim(id).primType, HdField::DirtyParams, &locators);
+    if (!locators.IsEmpty()) {
+      entries.emplace_back(id, locators);
+    }
+  }
+  HdDataSourceLocatorSet volumeLocators;
+  HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(
+      HdPrimTypeTokens->volume, HdChangeTracker::DirtyVolumeField, &volumeLocators);
+  for (const SdfPath &id : index->GetRprimIds()) {
+    if (terminal->GetPrim(id).primType == HdPrimTypeTokens->volume) {
+      entries.emplace_back(id, volumeLocators);
     }
   }
   if (!entries.empty()) {
