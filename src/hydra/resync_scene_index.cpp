@@ -136,7 +136,6 @@ void MarkRprimsDirty(HdRenderIndex *index, const HdDirtyBits bits)
     entries.emplace_back(id, locators);
   }
   resync->DirtyPrims(entries);
-  return dirtied;
 }
 
 void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
@@ -156,7 +155,6 @@ void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
     }
   }
   resync->DirtyPrims(entries);
-  return dirtied;
 }
 
 SdfPathVector MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
