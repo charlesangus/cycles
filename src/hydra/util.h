@@ -21,6 +21,7 @@
 #include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
+class HdRenderIndex;
 class HdSceneDelegate;
 class SdfPath;
 class TfToken;
@@ -88,6 +89,7 @@ void PopulatePointMotion(CCL_NS::Geometry *geom,
 
 /* The stage's time codes per second, by which time-code shutter offsets become seconds. */
 double GetTimeCodesPerSecond(PXR_NS::HdSceneDelegate *delegate);
+double GetTimeCodesPerSecond(const PXR_NS::HdRenderIndex &index);
 
 /* Read a primvar's value at shutter offset 0. */
 PXR_NS::VtValue ReadPrimvar(const PXR_NS::HdPrimvarsSchema &primvars, const PXR_NS::TfToken &name);

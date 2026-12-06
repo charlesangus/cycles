@@ -9,6 +9,7 @@
 #include <pxr/base/tf/token.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/types.h>
+#include <pxr/usd/sdf/path.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 class HdRenderIndex;
@@ -31,5 +32,8 @@ void MarkRprimsDirty(PXR_NS::HdRenderIndex *index, PXR_NS::HdDirtyBits bits);
 /* Dirties the topology of the meshes of index that have a subdivision scheme, the only rprims
  * Cycles' subdivision settings change, the same way and with the same restriction. */
 void MarkSubdivisionMeshesDirty(PXR_NS::HdRenderIndex *index);
+
+/* The fields sync again, reading their grids anew, and the volumes bind what they read. */
+void MarkFieldsDirty(PXR_NS::HdRenderIndex *index, const PXR_NS::SdfPathVector &fields);
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
