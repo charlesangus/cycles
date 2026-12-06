@@ -463,7 +463,8 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"resetsWritten", VtValue(_renderParam->resetsWritten.load())},
           {"resetsConverged", VtValue(_renderParam->resetsConverged.load())},
           {"aovNames", VtValue(HdCyclesAovNames())},
-          {"deepBytes", VtValue(deepBytes)}};
+          {"deepBytes", VtValue(deepBytes)},
+          {"natron:materialRejections", VtValue(_renderParam->GetMaterialRejections())}};
 }
 
 HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) const
