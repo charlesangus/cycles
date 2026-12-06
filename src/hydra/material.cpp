@@ -473,6 +473,9 @@ void HdCyclesMaterial::SyncShaderSettings(HdMaterialNetworkSchema network)
         continue;
       }
       SetNodeValue(_shader, *socket, sampled);
+      if (_volumeShader) {
+        SetNodeValue(_volumeShader, *socket, sampled);
+      }
       authored.insert(name);
     }
   }
@@ -480,7 +483,13 @@ void HdCyclesMaterial::SyncShaderSettings(HdMaterialNetworkSchema network)
     const SocketType *socket = _shader->type->find_input(ustring(name));
     if (socket && !authored.count(name)) {
       SetDefaultValue(_shader, *socket);
+      if (_volumeShader) {
+        SetDefaultValue(_volumeShader, *socket);
+      }
     }
+  }
+  if (_volumeShader) {
+    _volumeShader->tag_modified();
   }
 }
 
