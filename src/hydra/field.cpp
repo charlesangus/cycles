@@ -12,9 +12,7 @@
 #  include "hydra/session.h"
 #  include "scene/image_vdb.h"
 #  include "scene/scene.h"
-#  include "util/thread.h"
 
-#  include <cstdlib>
 #  include <filesystem>
 #  include <system_error>
 #endif
@@ -26,41 +24,6 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 #ifdef WITH_OPENVDB
-namespace {
-
-/* HDCYCLES_TEST_FIELD_LOAD_FAILURES="<grid name>:<count>:<tag>" fails the first <count> reads of
- * grids of that name, so that tests can make a load fail as it may under load. A new value counts
- * afresh. */
-bool TestFieldLoadFails(const std::string &gridName)
-{
-  const char *const value = std::getenv("HDCYCLES_TEST_FIELD_LOAD_FAILURES");
-  if (!value || !*value) {
-    return false;
-  }
-  const std::string spec(value);
-  const size_t nameEnd = spec.find(':');
-  if (nameEnd == std::string::npos || spec.compare(0, nameEnd, gridName) != 0) {
-    return false;
-  }
-  const int count = std::atoi(spec.c_str() + nameEnd + 1);
-
-  static thread_mutex mutex;
-  static std::string counted;
-  static int failed = 0;
-  const thread_scoped_lock lock(mutex);
-  if (spec != counted) {
-    counted = spec;
-    failed = 0;
-  }
-  if (failed >= count) {
-    return false;
-  }
-  ++failed;
-  return true;
-}
-
-}  // namespace
-
 class HdCyclesVolumeLoader : public VDBImageLoader {
  public:
   HdCyclesVolumeLoader(HdCyclesSession *session,
@@ -76,12 +39,18 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
       /* Blender initialises OpenVDB itself, so nothing in Cycles does. Without it no grid type
        * is registered and readGrid throws. The call is idempotent and thread-safe. */
       openvdb::initialize();
-      std::error_code exists;
-      if (!std::filesystem::exists(filePath, exists)) {
-        _absent = true;
+      std::error_code existsError;
+      const bool exists = std::filesystem::exists(filePath, existsError);
+      if (existsError) {
+        _failure = "could not tell whether " + filePath + " exists: " + existsError.message();
+        LOG_ERROR << "Error loading OpenVDB file: " << _failure;
         return;
       }
-      if (TestFieldLoadFails(gridName)) {
+      if (!exists) {
+        _absence = "there is no file " + filePath;
+        return;
+      }
+      if (session->TestFieldLoadFails(gridName)) {
         _failure = "test hook failure";
         LOG_ERROR << "Error loading OpenVDB file: " << _failure;
         return;
@@ -92,7 +61,7 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
 #  endif
       if (file.open(delay_load)) {
         if (!file.hasGrid(gridName)) {
-          _absent = true;
+          _absence = filePath + " has no grid " + gridName;
           return;
         }
         grid = file.readGrid(gridName);
@@ -119,10 +88,10 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
   {
     const bool loaded = VDBImageLoader::load_metadata(metadata, params, progress);
     std::string failure = _failure;
-    if (!loaded && failure.empty() && !_absent) {
+    if (!loaded && failure.empty() && _absence.empty()) {
       failure = "Cycles could not prepare the grid for rendering";
     }
-    _session->EndFieldLoad(_field, _load, failure);
+    _session->EndFieldLoad(_field, _load, failure, _absence);
     return loaded;
   }
 
@@ -131,7 +100,7 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
   SdfPath _field;
   uint64_t _load;
   std::string _failure;
-  bool _absent = false;
+  std::string _absence;
 };
 #endif
 
