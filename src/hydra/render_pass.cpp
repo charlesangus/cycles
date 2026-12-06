@@ -70,9 +70,13 @@ HdCyclesRenderPass::~HdCyclesRenderPass()
 bool HdCyclesRenderPass::IsConverged() const
 {
   /* The buffers hold the latest scene only once the render of the latest reset finished into
-   * them: a render a reset cut short may still mark them converged. */
+   * them: a render a reset cut short may still mark them converged. A reset the session thread
+   * counted on its own is recorded only at the next pass, and until then its stats would pair the
+   * frame with the record of an earlier reset. */
+  const uint64_t requested = _renderParam->session->get_reset_requests();
   if (_resyncPending || _renderParam->FieldRetryPending() ||
-      _renderParam->resetsConverged.load() != _renderParam->session->get_reset_requests())
+      _renderParam->resetsConverged.load() != requested ||
+      _renderParam->GetResetRecord().reset != requested)
   {
     return false;
   }
@@ -297,6 +301,12 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
       // the buffers converged again
       ResetConverged();
       _resyncPending = false;
+    }
+    else if (_renderParam->GetResetRecord().reset != session->get_reset_requests()) {
+      /* The session thread counts a reset of its own when it takes edits no pass asked a reset
+       * for. With nothing left to take, what Hydra holds now is what that reset renders; the
+       * scene lock keeps the session from counting another meanwhile. */
+      _renderParam->SetResetRecord(ResetRecord(motionBlur));
     }
 
     scene->mutex.unlock();
