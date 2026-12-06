@@ -8,6 +8,8 @@
 #include "hydra/config.h"
 #include "util/param.h"
 
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <pxr/imaging/hd/material.h>
@@ -91,10 +93,30 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
 
   std::vector<CCL_NS::ustring> PrimvarAovs() const;
 
+  /* Warns with message and keeps it in into, one of the rejection lists below. */
+  void Reject(std::vector<std::string> &into, const std::string &message);
+
+  /* Every rejection of the network as last synced, for the session. */
+  std::vector<std::string> Rejections() const;
+  void ClearRejections();
+
+  void SyncShaderSettings(PXR_NS::HdMaterialNetworkSchema network);
+
   const HdCyclesSession *_session = nullptr;
   CCL_NS::Shader *_shader = nullptr;
   CCL_NS::Shader *_volumeShader = nullptr;
   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
+  /* Nodes of the network that were not made, each true when its rejection says why and false for
+   * one skipped silently. A connection or terminal reading from one is left out without a
+   * rejection of its own. */
+  std::unordered_map<PXR_NS::SdfPath, bool, PXR_NS::SdfPath::Hash> _unmadeNodes;
+
+  /* What the session could not take of the network as last synced. The graph's (nodes,
+   * connections, terminals) change only when the graph is rebuilt, so a parameter edit updates
+   * the parameters' in place and keeps them. */
+  std::vector<std::string> _graphRejections;
+  std::vector<std::string> _parameterRejections;
+  std::vector<std::string> _settingRejections;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

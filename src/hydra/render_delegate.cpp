@@ -457,7 +457,8 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"resetsRequested", VtValue(_renderParam->session->get_reset_requests())},
           {"resetsWritten", VtValue(_renderParam->resetsWritten.load())},
           {"resetsConverged", VtValue(_renderParam->resetsConverged.load())},
-          {"aovNames", VtValue(HdCyclesAovNames())}};
+          {"aovNames", VtValue(HdCyclesAovNames())},
+          {"natron:materialRejections", VtValue(_renderParam->GetMaterialRejections())}};
 }
 
 HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) const

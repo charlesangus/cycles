@@ -30,17 +30,57 @@
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 /* Normalize a material network node name to a full SdfPath. The schema may
- * provide either a full path or a bare identifier. */
+ * provide a full path, a bare identifier, or a relative path (cycles/Diffuse1, for a
+ * shader in a scope under the material). A relative name goes under the absolute root,
+ * not under the material: the path is only a lookup key, built the same way for nodes,
+ * connections and terminals. */
 static SdfPath MaterialNodeNameToSdfPath(const TfToken &nodeName)
 {
   const std::string &s = nodeName.GetString();
-  if (s.empty()) {
+  if (s.empty() || !SdfPath::IsValidPathString(s)) {
     return SdfPath::EmptyPath();
   }
-  if (s[0] == '/' && SdfPath::IsValidPathString(s)) {
-    return SdfPath(s);
+  const SdfPath path(s);
+  return path.IsAbsolutePath() ? path : SdfPath::AbsoluteRootPath().AppendPath(path);
+}
+
+static bool HasParameters(const HdMaterialNodeSchema &nodeSchema)
+{
+  const HdMaterialNodeParameterContainerSchema params = nodeSchema.GetParameters();
+  return params && !params.GetNames().empty();
+}
+
+/* The nodes a connection or a terminal of the network reads from. */
+static std::unordered_set<SdfPath, SdfPath::Hash> UpstreamNodes(
+    const HdMaterialNetworkSchema &network)
+{
+  std::unordered_set<SdfPath, SdfPath::Hash> upstream;
+  const auto add = [&upstream](HdMaterialConnectionSchema connection) {
+    if (const HdTokenDataSourceHandle path = connection.GetUpstreamNodePath()) {
+      upstream.insert(MaterialNodeNameToSdfPath(path->GetTypedValue(0.0f)));
+    }
+  };
+  HdMaterialNodeContainerSchema nodes = network.GetNodes();
+  for (const TfToken &nodeName : nodes.GetNames()) {
+    HdMaterialConnectionVectorContainerSchema inputs = nodes.Get(nodeName).GetInputConnections();
+    for (const TfToken &input : inputs.GetNames()) {
+      HdMaterialConnectionVectorSchema connections = inputs.Get(input);
+      for (size_t i = 0; i < connections.GetNumElements(); i++) {
+        add(connections.GetElement(i));
+      }
+    }
   }
-  return SdfPath::AbsoluteRootPath().AppendChild(nodeName);
+  HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
+  for (const TfToken &terminalName : terminals.GetNames()) {
+    add(terminals.Get(terminalName));
+  }
+  return upstream;
+}
+
+/* A network node's name as the host knows it: the last element of its path. */
+static std::string NodeName(const SdfPath &nodePath)
+{
+  return nodePath.IsEmpty() ? std::string("<none>") : nodePath.GetName();
 }
 
 // clang-format off
@@ -49,7 +89,6 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
     ((cyclesSurface, "cycles:surface"))
     ((cyclesDisplacement, "cycles:displacement"))
     ((cyclesVolume, "cycles:volume"))
-    ((cyclesDisplacementMethod, "cycles:displacement_method"))
     (UsdPreviewSurface)
     (UsdUVTexture)
     (UsdPrimvarReader_float)
@@ -290,34 +329,6 @@ HdMaterialNetworkSchema MaterialNetwork(const HdContainerDataSourceHandle &primD
   return network;
 }
 
-/* Read from the network config, which a scene index sets without a node to hang it on. Unset or
- * unrecognised keeps bump. */
-DisplacementMethod ReadDisplacementMethod(HdMaterialNetworkSchema network)
-{
-  const HdSampledDataSourceHandle ds = network.GetConfig().Get(
-      CyclesMaterialTokens->cyclesDisplacementMethod);
-  if (!ds) {
-    return DISPLACE_BUMP;
-  }
-
-  const VtValue value = ds->GetValue(0.0f);
-  std::string method;
-  if (value.IsHolding<TfToken>()) {
-    method = value.UncheckedGet<TfToken>().GetString();
-  }
-  else if (value.IsHolding<std::string>()) {
-    method = value.UncheckedGet<std::string>();
-  }
-
-  if (method == "true") {
-    return DISPLACE_TRUE;
-  }
-  if (method == "both") {
-    return DISPLACE_BOTH;
-  }
-  return DISPLACE_BUMP;
-}
-
 bool IsConnected(HdMaterialNodeSchema nodeSchema, const TfToken &input)
 {
   return nodeSchema.GetInputConnections().Get(input).GetNumElements() > 0;
@@ -375,9 +386,103 @@ ShaderOutput *RefractingPreviewSurface(ShaderGraph *graph, PrincipledBsdfNode *s
   return add->output("Closure");
 }
 
+/* The Shader's own settings a material's config holds, keyed "cycles:<socket>". */
+const char *const kShaderSettings[] = {"emission_sampling_method",
+                                       "use_transparent_shadow",
+                                       "use_bump_map_correction",
+                                       "volume_sampling_method",
+                                       "volume_interpolation_method",
+                                       "volume_step_rate",
+                                       "displacement_method",
+                                       "pass_id"};
+
+void SetDefaultValue(Node *node, const SocketType &socket)
+{
+  switch (socket.type) {
+    case SocketType::BOOLEAN:
+      node->set(socket, *static_cast<const bool *>(socket.default_value));
+      break;
+    case SocketType::FLOAT:
+      node->set(socket, *static_cast<const float *>(socket.default_value));
+      break;
+    case SocketType::INT:
+    case SocketType::ENUM:
+      node->set(socket, *static_cast<const int *>(socket.default_value));
+      break;
+    default:
+      break;
+  }
+}
+
 }  // namespace
 
 HdCyclesMaterial::HdCyclesMaterial(const SdfPath &sprimId) : HdMaterial(sprimId) {}
+
+void HdCyclesMaterial::Reject(std::vector<std::string> &into, const std::string &message)
+{
+  TF_WARN("%s: %s", GetId().GetText(), message.c_str());
+  into.push_back(message);
+}
+
+void HdCyclesMaterial::ClearRejections()
+{
+  _graphRejections.clear();
+  _parameterRejections.clear();
+  _settingRejections.clear();
+}
+
+std::vector<std::string> HdCyclesMaterial::Rejections() const
+{
+  std::vector<std::string> rejections = _graphRejections;
+  rejections.insert(rejections.end(), _parameterRejections.begin(), _parameterRejections.end());
+  rejections.insert(rejections.end(), _settingRejections.begin(), _settingRejections.end());
+  return rejections;
+}
+
+/* A setting the config leaves out goes back to its default, so that removing it from the
+ * material undoes it. */
+void HdCyclesMaterial::SyncShaderSettings(HdMaterialNetworkSchema network)
+{
+  static const std::string prefix = "cycles:";
+  const HdContainerDataSourceHandle config = network.GetConfig().GetContainer();
+  std::unordered_set<std::string> authored;
+
+  _settingRejections.clear();
+  if (config) {
+    for (const TfToken &key : config->GetNames()) {
+      const std::string &text = key.GetString();
+      if (text.compare(0, prefix.size(), prefix) != 0) {
+        continue;
+      }
+      const std::string name = text.substr(prefix.size());
+      const bool known = std::find(std::begin(kShaderSettings), std::end(kShaderSettings), name) !=
+                         std::end(kShaderSettings);
+      const SocketType *socket = known ? _shader->type->find_input(ustring(name)) : nullptr;
+      const HdSampledDataSourceHandle value = HdSampledDataSource::Cast(config->Get(key));
+      if (!socket || !value) {
+        Reject(_settingRejections, "the material has no setting '" + name + "'");
+        continue;
+      }
+      const VtValue sampled = value->GetValue(0.0f);
+      if (socket->type == SocketType::ENUM && sampled.IsHolding<TfToken>() &&
+          !socket->enum_values->exists(ustring(sampled.UncheckedGet<TfToken>().GetString())))
+      {
+        Reject(_settingRejections,
+               "the material setting '" + name + "' has no value '" +
+                   sampled.UncheckedGet<TfToken>().GetString() + "'");
+        continue;
+      }
+      SetNodeValue(_shader, *socket, sampled);
+      authored.insert(name);
+    }
+  }
+  for (const char *name : kShaderSettings) {
+    const SocketType *socket = _shader->type->find_input(ustring(name));
+    if (socket && !authored.count(name)) {
+      SetDefaultValue(_shader, *socket);
+    }
+  }
+}
 
 HdCyclesMaterial::~HdCyclesMaterial() = default;
 
@@ -410,26 +515,26 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
     const HdMaterialNetworkSchema network = MaterialNetwork(primDs);
 
     if (network) {
-      _shader->set_displacement_method(ReadDisplacementMethod(network));
       if (!_nodes.empty() && !dirtyResource) {
+        _parameterRejections.clear();
         /* The volume shader holds a copy of the graph, so it is rebuilt on any change. */
         if (UpdateParameters(network) || _volumeShader) {
           PopulateShaderGraph(network, lock.scene);
-          _shader->tag_modified();
         }
-        else {
-          _shader->tag_modified();
-        }
+        _shader->tag_modified();
       }
       else {
         PopulateShaderGraph(network, lock.scene);
         _shader->tag_modified();
       }
+      SyncShaderSettings(network);
     }
     else {
       TF_RUNTIME_ERROR("Could not get a material network for %s.", id.GetText());
+      ClearRejections();
       PopulateFallbackShaderGraph();
     }
+    _session->SetMaterialRejections(id, Rejections());
   }
 
   if (_shader->is_modified()) {
@@ -542,11 +647,16 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
 
     /* See if the parameter name is in USDPreviewSurface terms, and needs to be converted .*/
     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
-    const std::string inputName = opacityToTransmission ?
-                                      "transmission_weight" :
-                                  inputMapping ?
-                                      inputMapping->parameterName(paramName, nullptr, &value) :
-                                      paramName.GetString();
+    std::string inputName = opacityToTransmission ?
+                                "transmission_weight" :
+                            inputMapping ?
+                                inputMapping->parameterName(paramName, nullptr, &value) :
+                                paramName.GetString();
+    /* A USD property name cannot hold '.', so a socket inside a struct (tex_mapping.scale)
+     * arrives namespaced with ':'. */
+    if (!inputMapping) {
+      std::replace(inputName.begin(), inputName.end(), ':', '.');
+    }
 
     /* Find the input to write the parameter value to. */
     const SocketType *input = nullptr;
@@ -561,11 +671,24 @@ bool HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
       if (inputMapping && inputMapping->isIgnored(paramName)) {
         continue;
       }
-      TF_WARN("Could not find parameter '%s' on node '%s' ('%s')",
-              paramName.GetText(),
-              nodePath.GetText(),
-              nodeDesc.node->name.c_str());
+      Reject(_parameterRejections,
+             "node '" + NodeName(nodePath) + "' (" + nodeDesc.node->type->name.string() +
+                 ") has no parameter '" + paramName.GetString() + "'");
       continue;
+    }
+
+    if (input->type == SocketType::ENUM &&
+        (value.IsHolding<TfToken>() || value.IsHolding<std::string>()))
+    {
+      const std::string name = value.IsHolding<TfToken>() ?
+                                   value.UncheckedGet<TfToken>().GetString() :
+                                   value.UncheckedGet<std::string>();
+      if (!input->enum_values || !input->enum_values->exists(ustring(name))) {
+        Reject(_parameterRejections,
+               "parameter '" + paramName.GetString() + "' of node '" + NodeName(nodePath) +
+                   "' has no value '" + name + "'");
+        continue;
+      }
     }
 
     SetNodeValue(nodeDesc.node, *input, value);
@@ -581,13 +704,20 @@ bool HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
   for (const TfToken &nodeName : nodes.GetNames()) {
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
 
+    HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
-      TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
+      const auto unmade = _unmadeNodes.find(nodePath);
+      if (unmade == _unmadeNodes.end()) {
+        TF_RUNTIME_ERROR("Could not update parameters on missing node '%s'", nodePath.GetText());
+      }
+      else if (!unmade->second && HasParameters(nodeSchema)) {
+        /* A node skipped silently for having nothing is now reported. */
+        rebuild = true;
+      }
       continue;
     }
 
-    HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     rebuild |= UpdateParameters(nodeIt->second,
                                 nodeSchema.GetParameters(),
                                 nodePath,
@@ -632,10 +762,9 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
       if (inputMapping && inputMapping->isIgnored(dstSocketName)) {
         continue;
       }
-      TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
-              nodePath.GetText(),
-              dstSocketName.GetText(),
-              dstSocketName.GetText());
+      Reject(_graphRejections,
+             "node '" + NodeName(nodePath) + "' (" + nodeDesc.node->type->name.string() +
+                 ") has no input '" + dstSocketName.GetString() + "' to connect");
       continue;
     }
 
@@ -643,8 +772,9 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
      * inputs etc). Cycles inputs are single-connection, and the right lowering
      * depends on the node type, so just take the first and warn. */
     if (count > 1) {
-      TF_WARN(
-          "Ignoring multiple connections to '%s.%s'", nodePath.GetText(), dstSocketName.GetText());
+      Reject(_graphRejections,
+             "input '" + dstSocketName.GetString() + "' of node '" + NodeName(nodePath) +
+                 "' takes one connection: the first is kept");
     }
 
     HdMaterialConnectionSchema connSchema = connVec.GetElement(0);
@@ -659,12 +789,13 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
 
     const auto srcNodeIt = _nodes.find(upstreamNodePath);
     if (srcNodeIt == _nodes.end()) {
-      TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', node '%s' was not found",
-              upstreamNodePath.GetText(),
-              upstreamOutputName.GetText(),
-              nodePath.GetText(),
-              dstSocketName.GetText(),
-              upstreamNodePath.GetText());
+      if (_unmadeNodes.count(upstreamNodePath)) {
+        continue;
+      }
+      Reject(_graphRejections,
+             "node '" + NodeName(upstreamNodePath) + "', connected to input '" +
+                 dstSocketName.GetString() + "' of node '" + NodeName(nodePath) +
+                 "', was not made");
       continue;
     }
 
@@ -682,12 +813,11 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
     }
 
     if (!output) {
-      TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not found",
-              upstreamNodePath.GetText(),
-              upstreamOutputName.GetText(),
-              nodePath.GetText(),
-              dstSocketName.GetText(),
-              upstreamOutputName.GetText());
+      Reject(_graphRejections,
+             "node '" + NodeName(upstreamNodePath) + "' (" +
+                 srcNodeIt->second.node->type->name.string() + ") has no output '" +
+                 upstreamOutputName.GetString() + "' to connect to input '" +
+                 dstSocketName.GetString() + "' of node '" + NodeName(nodePath) + "'");
       continue;
     }
 
@@ -775,15 +905,23 @@ std::vector<ustring> HdCyclesMaterial::PrimvarAovs() const
 void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scene *scene)
 {
   _nodes.clear();
+  _unmadeNodes.clear();
+  _graphRejections.clear();
+  _parameterRejections.clear();
 
   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
 
   HdMaterialNodeContainerSchema nodes = network.GetNodes();
+  const std::unordered_set<SdfPath, SdfPath::Hash> readFrom = UpstreamNodes(network);
 
   /* Iterate all the nodes first and build a complete but unconnected graph with parameters set. */
   for (const TfToken &nodeName : nodes.GetNames()) {
     HdMaterialNodeSchema nodeSchema = nodes.Get(nodeName);
     const SdfPath nodePath = MaterialNodeNameToSdfPath(nodeName);
+    if (nodePath.IsEmpty()) {
+      Reject(_graphRejections, "node '" + nodeName.GetString() + "' has a name that is no path");
+      continue;
+    }
 
     NodeDesc nodeDesc = {};
 
@@ -798,6 +936,18 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
                                           nodeSchema.GetNodeIdentifier()->GetTypedValue(0.0f) :
                                           TfToken();
       const std::string &nodeTypeId = nodeTypeIdToken.GetString();
+
+      if (nodeTypeId.empty()) {
+        /* A scene index filter that deletes a node can leave its name behind with no data, once
+         * it has taken away every connection and terminal reading from it. A typeless node that
+         * something still reads from, or that holds parameters, was authored without a type. */
+        const bool reported = HasParameters(nodeSchema) || readFrom.count(nodePath);
+        if (reported) {
+          Reject(_graphRejections, "node '" + NodeName(nodePath) + "' has no shader type");
+        }
+        _unmadeNodes.emplace(nodePath, reported);
+        continue;
+      }
 
       ustring cyclesType(nodeTypeId);
       if (nodeTypeId.starts_with("cycles_") || nodeTypeId.starts_with("cycles:")) {
@@ -826,7 +976,10 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
         _nodes.emplace(nodePath, nodeDesc);
       }
       else {
-        TF_RUNTIME_ERROR("Could not create node '%s'", nodePath.GetText());
+        Reject(_graphRejections,
+               "node '" + NodeName(nodePath) + "' is of a type Cycles does not have, '" +
+                   nodeTypeId + "'");
+        _unmadeNodes.emplace(nodePath, true);
         continue;
       }
     }
@@ -844,6 +997,9 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
 
     const auto nodeIt = _nodes.find(nodePath);
     if (nodeIt == _nodes.end()) {
+      if (_unmadeNodes.count(nodePath)) {
+        continue;
+      }
       TF_RUNTIME_ERROR("Could not find node '%s' to connect", nodePath.GetText());
       continue;
     }
@@ -866,7 +1022,12 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
 
     const auto nodeIt = _nodes.find(upstreamNodePath);
     if (nodeIt == _nodes.end()) {
-      TF_RUNTIME_ERROR("Could not find terminal node '%s'", upstreamNodePath.GetText());
+      if (_unmadeNodes.count(upstreamNodePath)) {
+        continue;
+      }
+      Reject(_graphRejections,
+             "node '" + NodeName(upstreamNodePath) + "', connected to the " +
+                 terminalName.GetString() + " terminal, was not made");
       continue;
     }
 
@@ -909,17 +1070,26 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
 
     ShaderInput *const input = inputName ? graph->output()->input(inputName) : nullptr;
     if (!input) {
-      TF_RUNTIME_ERROR("Could not find terminal input '%s.%s'",
-                       upstreamNodePath.GetText(),
-                       inputName ? inputName : "<null>");
+      Reject(_graphRejections, "the material has no terminal '" + terminalName.GetString() + "'");
       continue;
     }
 
-    ShaderOutput *output = outputName ? node->output(outputName) : nullptr;
+    /* A native node's output is named after its socket, as its inputs are; a mapped node's
+     * after the socket's UI name. */
+    ShaderOutput *output = nullptr;
+    for (ShaderOutput *out : node->outputs) {
+      if (outputName && (out->name() == outputName ||
+                         string_iequals(out->socket_type.name.string(), outputName)))
+      {
+        output = out;
+        break;
+      }
+    }
     if (!output) {
-      TF_RUNTIME_ERROR("Could not find terminal output '%s.%s'",
-                       upstreamNodePath.GetText(),
-                       outputName ? outputName : "<null>");
+      Reject(_graphRejections,
+             "node '" + NodeName(upstreamNodePath) + "' (" + node->type->name.string() +
+                 ") has no output '" + (outputName ? outputName : "") + "' for the " +
+                 terminalName.GetString() + " terminal");
       continue;
     }
 
@@ -1010,11 +1180,14 @@ void HdCyclesMaterial::SyncAovOutputs(const HdRenderIndex &renderIndex, Scene *s
 
   const HdMaterialNetworkSchema network = MaterialNetwork(sceneIndex->GetPrim(GetId()).dataSource);
   if (network) {
-    _shader->set_displacement_method(ReadDisplacementMethod(network));
     PopulateShaderGraph(network, scene);
+    SyncShaderSettings(network);
     _shader->tag_modified();
+    _session->SetMaterialRejections(GetId(), Rejections());
   }
   else {
+    ClearRejections();
+    _session->SetMaterialRejections(GetId(), {});
     PopulateFallbackShaderGraph(true);
   }
 
@@ -1032,8 +1205,11 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
 
   const SceneLock lock(renderParam);
   const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  static_cast<const HdCyclesSession *>(renderParam)->SetMaterialRejections(GetId(), {});
 
   _nodes.clear();
+  _unmadeNodes.clear();
+  ClearRejections();
 
   if (!keep_nodes) {
     lock.scene->delete_node(_shader);
