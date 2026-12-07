@@ -72,8 +72,12 @@ class DeepRenderBuffers {
   /* The samples of a pixel (host-side, after copy_from_device), in slot order. */
   void get_pixel_samples(size_t pixel_index, vector<DeepSampleData> &out_samples) const;
 
-  /* Sorts samples front to back and merges those within the depth merge threshold: their light,
-   * stops and counts add up, and the object with more stops gives the merged sample its id. */
+  /* The camera paths traced through a pixel (host-side, after copy_from_device). */
+  uint32_t get_pixel_path_count(size_t pixel_index) const;
+
+  /* Sorts samples front to back and merges those within the depth merge threshold, and volume
+   * segments overlapping by more than half of the shorter one: their light, stops and counts add
+   * up, and the object with more stops gives the merged sample its id. */
   void sort_and_merge(vector<DeepSampleData> &samples) const;
 
   int get_width() const
@@ -144,7 +148,8 @@ class DeepRenderBuffers {
   int stride_ = DEEP_STRIDE_FULL;
   float depth_merge_threshold_ = 0.01f;
 
-  /* Per-pixel sample count (atomic during render). */
+  /* Per-pixel counts, atomic during render: width * height slots claimed, then width * height
+   * camera paths traced (kernel/film/deep_write.h). */
   device_vector<uint32_t> sample_counts_;
 
   /* Slots: width * height * max_samples_per_pixel of stride floats each, organized as

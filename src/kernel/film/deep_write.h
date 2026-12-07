@@ -60,8 +60,10 @@ CCL_NAMESPACE_BEGIN
 #    define deep_publish_fence() ((void)0)
 #  endif
 
-/* Same depth for the merge: surfaces within the merge threshold, volume segments that touch.
- * Samples of different objects stay apart so each keeps its own id. */
+/* Same depth for the merge: samples whose fronts are within the merge threshold, and volume
+ * segments that overlap by more than half of the shorter one, so the pieces a volume is split into
+ * (shade_volume.h) stay apart where they only touch. Samples of different objects stay apart so
+ * each keeps its own id. */
 ccl_device_inline bool deep_same_depth(const float z,
                                        const float z_back,
                                        const bool volume,
@@ -73,8 +75,11 @@ ccl_device_inline bool deep_same_depth(const float z,
   if (volume != svolume) {
     return false;
   }
-  return volume ? (z <= sz_back + threshold && z_back >= sz - threshold) :
-                  fabsf(z - sz) < threshold;
+  if (fabsf(z - sz) < threshold) {
+    return true;
+  }
+  return volume &&
+         fminf(z_back, sz_back) - fmaxf(z, sz) > 0.5f * fminf(z_back - z, sz_back - sz);
 }
 
 /**
@@ -216,6 +221,23 @@ film_write_deep_sample_volume(KernelGlobals kg,
 {
   return film_write_deep_sample_transparent(
       kg, pixel_index, deep_samples, sample_counts, object, z_entry, z_exit, stop);
+}
+
+/* Count a camera path of the pixel. The output driver resolves the samples' stops against the
+ * paths through the pixel (DeepOutputDriver::populate_pixel_samples), including those that leave
+ * no sample. The path counts follow the pixels' slot counts in the counts buffer. */
+ccl_device_inline void film_deep_count_path(KernelGlobals kg, const uint32_t pixel_index)
+{
+  if (!kernel_data.film.use_deep_output) {
+    return;
+  }
+  ccl_global uint32_t *sample_counts = (ccl_global uint32_t *)
+                                           kernel_data.film.deep_sample_counts_ptr;
+  const uint32_t num_pixels = kernel_data.film.deep_width * kernel_data.film.deep_height;
+  if (!sample_counts || pixel_index >= num_pixels) {
+    return;
+  }
+  atomic_fetch_and_add_uint32(&sample_counts[num_pixels + pixel_index], 1);
 }
 
 /* Add a light contribution of a path to its deep sample. */

@@ -664,6 +664,9 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     Node *node = nullptr;
     if (const SocketType *socket = FindSettingSocket(scene, key.GetString(), &node)) {
       const SceneLock lock(_renderParam.get());
+      // A setting made while Opacity Only overrides the integrator is the user's value, which
+      // comes back after it
+      const bool opacityOnly = node == scene->integrator && _renderParam->ReleaseOpacityOnly();
       if (node == scene->background && socket->name == "transparent") {
         // An empty value goes back to the default the lights pick
         if (value.IsEmpty()) {
@@ -696,6 +699,9 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
       }
       else {
         SetNodeValue(node, *socket, value);
+      }
+      if (opacityOnly) {
+        _renderParam->SetOpacityOnly(true);
       }
       if (node == scene->integrator) {
         scene->integrator->tag_update(scene, Integrator::UPDATE_NONE);
@@ -749,6 +755,13 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
 
   Node *node = nullptr;
   if (const SocketType *socket = FindSettingSocket(scene, key.GetString(), &node)) {
+    if (node == scene->integrator) {
+      // The value set, not the one Opacity Only holds the integrator at
+      VtValue userValue = _renderParam->GetOpacityOnlyUserValue(socket->name.string());
+      if (!userValue.IsEmpty()) {
+        return userValue;
+      }
+    }
     return GetNodeValue(node, *socket);
   }
 

@@ -122,10 +122,6 @@ void updateDeepBuffer(const HdCyclesSession *renderParam, const OutputDriver::Ti
   }
 
   const size_t numPixels = size_t(width) * size_t(height);
-  std::vector<float> beauty(numPixels * 4);
-  if (tile.get_pass_pixels(HdAovTokens->color.GetString(), 4, beauty.data())) {
-    deep->set_beauty_buffer(beauty.data(), width, height);
-  }
   const std::unique_ptr<std::vector<std::vector<blender::DeepSample>>> samples(
       deep->get_processed_deep_data());
   if (!samples || samples->size() != numPixels) {

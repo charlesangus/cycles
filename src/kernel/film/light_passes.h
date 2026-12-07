@@ -344,8 +344,8 @@ ccl_device_forceinline void film_write_shadow_catcher_bounce_data(
  * Render passes.
  */
 
-/* Write combined pass. */
-ccl_device_inline void film_write_combined_pass(KernelGlobals kg,
+/* Write combined pass; false when the shadow catcher took the contribution instead. */
+ccl_device_inline bool film_write_combined_pass(KernelGlobals kg,
                                                 const PathRayVisibility path_visibility,
                                                 const uint32_t path_flag,
                                                 const int sample,
@@ -357,7 +357,7 @@ ccl_device_inline void film_write_combined_pass(KernelGlobals kg,
 {
 #ifdef __SHADOW_CATCHER__
   if (film_write_shadow_catcher(kg, path_flag, contribution, buffer)) {
-    return;
+    return false;
   }
 #endif
 
@@ -377,6 +377,7 @@ ccl_device_inline void film_write_combined_pass(KernelGlobals kg,
 #else
   (void)deep_slot;
 #endif
+  return true;
 }
 
 /* Write combined pass with transparency. */
@@ -732,13 +733,16 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
                                          kernel_data.background.lightgroup);
 }
 
-/* Write emission to render buffer. */
-ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
-                                                  ConstIntegratorState state,
-                                                  const Spectrum L,
-                                                  ccl_global float *ccl_restrict render_buffer,
-                                                  const float depth,
-                                                  const int lightgroup = LIGHTGROUP_NONE)
+/* Write volume emission to render buffer, its light to the deep sample at deep_slot. Returns the
+ * light added to the combined pass (none when the shadow catcher took it), for a caller that shares
+ * it out over several deep samples itself. */
+ccl_device_inline Spectrum film_write_volume_emission(KernelGlobals kg,
+                                                      ConstIntegratorState state,
+                                                      const Spectrum L,
+                                                      ccl_global float *ccl_restrict render_buffer,
+                                                      const float depth,
+                                                      const int lightgroup,
+                                                      const uint32_t deep_slot)
 {
   Spectrum contribution = L;
   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
@@ -749,17 +753,18 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
   const int sample = INTEGRATOR_STATE(state, path, sample);
   const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
 
-  film_write_combined_pass(kg,
-                           path_visibility,
-                           path_flag,
-                           sample,
-                           contribution,
-                           buffer,
-                           depth,
-                           pixel_index,
-                           INTEGRATOR_STATE(state, path, deep_slot));
+  const bool combined = film_write_combined_pass(kg,
+                                                 path_visibility,
+                                                 path_flag,
+                                                 sample,
+                                                 contribution,
+                                                 buffer,
+                                                 depth,
+                                                 pixel_index,
+                                                 deep_slot);
   film_write_emission_or_background_pass(
       kg, state, contribution, buffer, kernel_data.film.pass_emission, lightgroup);
+  return combined ? contribution : zero_spectrum();
 }
 
 ccl_device_inline void film_write_surface_emission(KernelGlobals kg,

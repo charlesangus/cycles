@@ -50,7 +50,7 @@ bool DeepRenderBuffers::reset(int new_width, int new_height, int new_max_samples
   /* Every pixel gets max_samples_per_pixel slots: the kernel claims them without a host pass. */
   bool allocated = true;
   try {
-    sample_counts_.alloc(num_pixels);
+    sample_counts_.alloc(num_pixels * 2);
     sample_data_.alloc(max_total_samples * stride_);
     zero();
   }
@@ -137,10 +137,19 @@ void DeepRenderBuffers::get_pixel_samples(const size_t pixel_index,
   }
 }
 
+uint32_t DeepRenderBuffers::get_pixel_path_count(const size_t pixel_index) const
+{
+  const size_t num_pixels = static_cast<size_t>(width_) * height_;
+  if (!is_allocated() || pixel_index >= num_pixels) {
+    return 0;
+  }
+  return sample_counts_.data()[num_pixels + pixel_index];
+}
+
 void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
 {
   std::sort(samples.begin(), samples.end());
-  if (samples.size() <= 1 || depth_merge_threshold_ <= 0.0f) {
+  if (samples.size() <= 1) {
     return;
   }
 
@@ -155,8 +164,11 @@ void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
       DeepSampleData &prev = samples[w - 1];
       const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
       const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
-      const bool close = prev_volume ? cur.z <= prev.z_back + depth_merge_threshold_ :
-                                       std::abs(cur.z - prev.z) < depth_merge_threshold_;
+      /* As the kernel merges (deep_same_depth in kernel/film/deep_write.h). */
+      const bool close = std::abs(cur.z - prev.z) < depth_merge_threshold_ ||
+                         (prev_volume && std::min(prev.z_back, cur.z_back) - cur.z >
+                                             0.5f * std::min(prev.z_back - prev.z,
+                                                             cur.z_back - cur.z));
       if (prev_volume == cur_volume && close) {
         bool found = false;
         for (std::pair<uint32_t, float> &entry : object_stops) {

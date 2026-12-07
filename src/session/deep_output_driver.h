@@ -92,14 +92,9 @@ class DeepOutputDriver {
   /* Set the callback function for writing deep EXR files. */
   void set_write_callback(DeepExrWriteCallback callback);
 
-  /* Set the colour pass, whose alpha tells how many paths went through each pixel.
-   * The buffer should contain RGBA floats, size = width * height * 4. */
-  void set_beauty_buffer(const float *rgba_buffer, int width, int height);
-
   /* Get processed deep data for compositor storage.
    * Uses std::vector to match Blender render/imbuf API expectations.
-   * Returns a newly allocated vector that becomes owned by the caller.
-   * Must call set_beauty_buffer first for Deep Recolor. */
+   * Returns a newly allocated vector that becomes owned by the caller. */
   std::vector<std::vector<blender::DeepSample>> *get_processed_deep_data();
 
   /* Get deep output dimensions. */
@@ -180,10 +175,6 @@ class DeepOutputDriver {
 
   DeepExrWriteCallback write_callback_;
 
-  /* The colour pass (set_beauty_buffer). */
-  vector<float> beauty_buffer_;
-  bool use_beauty_buffer_ = false;
-
   /* Stored as std::vector to match Blender's IMB_exr_save_deep API. */
   unique_ptr<std::vector<std::vector<blender::DeepSample>>> processed_cache_;
   bool deep_buffers_processed_ = false;
@@ -203,9 +194,9 @@ class DeepOutputDriver {
                               bool track_overlap,
                               vector<uint8_t> &pixel_written,
                               bool &overlap_logged);
-  void populate_pixel_samples(size_t global_idx, const vector<DeepSampleData> &samples);
-  void get_beauty_pixel(
-      size_t global_idx, float &beauty_r, float &beauty_g, float &beauty_b, float &beauty_a) const;
+  void populate_pixel_samples(size_t global_idx,
+                              const vector<DeepSampleData> &samples,
+                              uint32_t path_count);
   std::vector<std::vector<blender::DeepSample>> *ensure_processed_cache();
 };
 

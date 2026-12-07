@@ -18,7 +18,6 @@
 CCL_NAMESPACE_BEGIN
 
 namespace {
-constexpr float deep_alpha_epsilon = 1e-6f;
 /* Avoid precision loss near full opacity. */
 constexpr size_t deep_memory_headroom_bytes = 32 * 1024 * 1024ULL;
 }  // namespace
@@ -39,8 +38,6 @@ void DeepOutputDriver::reset(int width, int height, int max_samples_per_pixel, i
   stride_ = stride;
   processed_cache_.reset();
   deep_buffers_processed_ = false;
-  beauty_buffer_.clear();
-  use_beauty_buffer_ = false;
   device_buffers_.clear();
   failure_.clear();
   allocated_bytes_ = 0;
@@ -109,10 +106,11 @@ bool DeepOutputDriver::compute_deep_bytes(int width,
     return false;
   }
   const size_t total_samples = num_pixels * samples;
-  if (num_pixels > max_size / sizeof(uint32_t)) {
+  /* A pixel counts the slots it claimed and the camera paths through it. */
+  if (num_pixels > max_size / (2 * sizeof(uint32_t))) {
     return false;
   }
-  const size_t count_bytes = num_pixels * sizeof(uint32_t);
+  const size_t count_bytes = num_pixels * 2 * sizeof(uint32_t);
   const size_t slot_bytes = static_cast<size_t>(stride_) * sizeof(float);
   if (total_samples > max_size / slot_bytes) {
     return false;
@@ -228,7 +226,7 @@ vector<DeepOutputDriver::DeepBufferSnapshot> DeepOutputDriver::snapshot_device_b
     const size_t total_floats = num_pixels * static_cast<size_t>(snapshot.max_samples) *
                                 static_cast<size_t>(snapshot.stride);
     snapshot.sample_counts.assign(existing.buffers->get_sample_counts().data(),
-                                  existing.buffers->get_sample_counts().data() + num_pixels);
+                                  existing.buffers->get_sample_counts().data() + num_pixels * 2);
     snapshot.sample_data.assign(existing.buffers->get_slot_data().data(),
                                 existing.buffers->get_slot_data().data() + total_floats);
 
@@ -332,7 +330,7 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
     }
 
     const size_t dst_pixels = static_cast<size_t>(dst_width) * dst_height;
-    std::fill(dst_counts, dst_counts + dst_pixels, 0);
+    std::fill(dst_counts, dst_counts + dst_pixels * 2, 0);
 
     for (int y = 0; y < dst_height; ++y) {
       const int global_y = slice.full_y + y;
@@ -350,6 +348,9 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
         }
 
         const size_t src_idx = static_cast<size_t>(src_y) * snapshot->width + src_x;
+        const size_t src_pixels = static_cast<size_t>(snapshot->width) * snapshot->height;
+        const size_t dst_idx = static_cast<size_t>(y) * dst_width + x;
+        dst_counts[dst_pixels + dst_idx] = snapshot->sample_counts[src_pixels + src_idx];
         uint32_t count = snapshot->sample_counts[src_idx];
         if (count == 0) {
           continue;
@@ -364,7 +365,6 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
           count = static_cast<uint32_t>(dst_max_samples);
         }
 
-        const size_t dst_idx = static_cast<size_t>(y) * dst_width + x;
         dst_counts[dst_idx] = count;
 
         const size_t src_offset = src_idx * static_cast<size_t>(snapshot->max_samples) * stride;
@@ -479,22 +479,6 @@ std::vector<std::vector<blender::DeepSample>> *DeepOutputDriver::get_processed_d
   }
 
   return processed_cache_.release();
-}
-
-void DeepOutputDriver::set_beauty_buffer(const float *rgba_buffer, int width, int height)
-{
-  if (!rgba_buffer || width != width_ || height != height_) {
-    use_beauty_buffer_ = false;
-    beauty_buffer_.clear();
-    processed_cache_.reset();
-    return;
-  }
-
-  const size_t size = static_cast<size_t>(width) * height * 4;
-  beauty_buffer_.resize(size);
-  memcpy(beauty_buffer_.data(), rgba_buffer, size * sizeof(float));
-  use_beauty_buffer_ = true;
-  processed_cache_.reset();
 }
 
 bool DeepOutputDriver::is_enabled() const
@@ -618,33 +602,14 @@ void DeepOutputDriver::merge_slice_into_cache(const DeepBufferSlice &slice,
 
       slice.buffers->get_pixel_samples(local_idx, samples);
       slice.buffers->sort_and_merge(samples);
-      populate_pixel_samples(global_idx, samples);
+      populate_pixel_samples(global_idx, samples, slice.buffers->get_pixel_path_count(local_idx));
     }
   }
 }
 
-void DeepOutputDriver::get_beauty_pixel(size_t global_idx,
-                                        float &beauty_r,
-                                        float &beauty_g,
-                                        float &beauty_b,
-                                        float &beauty_a) const
-{
-  beauty_r = 0.0f;
-  beauty_g = 0.0f;
-  beauty_b = 0.0f;
-  beauty_a = -1.0f;
-
-  if (use_beauty_buffer_ && global_idx * 4 + 3 < beauty_buffer_.size()) {
-    const size_t beauty_offset = global_idx * 4;
-    beauty_r = beauty_buffer_[beauty_offset + 0];
-    beauty_g = beauty_buffer_[beauty_offset + 1];
-    beauty_b = beauty_buffer_[beauty_offset + 2];
-    beauty_a = beauty_buffer_[beauty_offset + 3];
-  }
-}
-
 void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
-                                              const vector<DeepSampleData> &samples)
+                                              const vector<DeepSampleData> &samples,
+                                              const uint32_t path_count)
 {
   const int count = int(samples.size());
   std::vector<blender::DeepSample> &out = (*processed_cache_)[global_idx];
@@ -653,28 +618,20 @@ void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
     return;
   }
 
-  float beauty_r = 0.0f;
-  float beauty_g = 0.0f;
-  float beauty_b = 0.0f;
-  float beauty_a = -1.0f;
-  get_beauty_pixel(global_idx, beauty_r, beauty_g, beauty_b, beauty_a);
-
   /* Sorted front to back, sample i holds the light L_i of the stop_i paths that ended there (its
    * own sum and weight, kernel/film/deep_write.h). Its colour is L_i / stop_i, unpremultiplied,
    * whatever lies in front of it. Of the N paths through the pixel, reach_i = N minus the stops in
    * front got to it, so
    *   alpha_i = stop_i / reach_i,   premultiplied colour_i = L_i / reach_i
-   * and flattening gives sum(L_i) / N, the colour pass. N comes from the colour pass's alpha
-   * (stops / N), as paths that hit nothing leave no sample. */
+   * and flattening gives sum(L_i) / N, the colour pass. N is the camera paths the kernel counted
+   * through the pixel, as paths that hit nothing leave no sample. */
   double stops = 0.0, paths = 0.0;
   for (int s = 0; s < count; s++) {
     stops += samples[s].stop;
     paths += samples[s].count;
   }
-  double N = stops;
-  if (use_beauty_buffer_ && beauty_a > deep_alpha_epsilon && beauty_a < 1.0f) {
-    N = stops / beauty_a;
-  }
+  /* The stops can sum a little past the paths: a path's weight through a volume is an estimate. */
+  double N = std::max((double)path_count, stops);
   if (N <= 0.0) {
     /* Only samples paths went through, which carry light without coverage. */
     N = std::max(paths, 1.0);
