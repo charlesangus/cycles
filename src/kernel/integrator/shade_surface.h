@@ -603,15 +603,15 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   if ((label & LABEL_TRANSPARENT) && kernel_data.film.use_deep_output &&
       INTEGRATOR_STATE(state, path, bounce) == 0)
   {
-    /* The transparent closure is picked by sample weight, not by transparency, and the throughput
-     * makes up the difference: the path goes on with the share of its deep weight its throughput
-     * kept, and the sample here keeps the rest. Per path the stops then add up to one minus the
-     * throughput that reaches a transparent background, which is the colour pass's alpha. */
+    /* The sample here already kept its expected share. The transparent closure is picked by sample
+     * weight, not by transparency, and the throughput makes up the difference, so the path goes on
+     * with the share of its deep weight its throughput kept; over the paths of a pixel that is
+     * what the surface let through. */
     const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-    const float weight = INTEGRATOR_STATE(state, path, deep_weight) *
-                         safe_divide(average(throughput * bsdf_weight), average(throughput));
-    film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot), weight);
-    INTEGRATOR_STATE_WRITE(state, path, deep_weight) = weight;
+    INTEGRATOR_STATE_WRITE(state, path, deep_weight) = INTEGRATOR_STATE(state, path, deep_weight) *
+                                                       safe_divide(
+                                                           average(throughput * bsdf_weight),
+                                                           average(throughput));
   }
 #endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
@@ -861,6 +861,21 @@ ccl_device int integrate_surface(KernelGlobals kg,
         if (depth > 0.0f) {
           const float alpha = average(surface_shader_alpha(&sd));
           if (alpha > 0.0f) {
+            /* The stop is the share of the path this surface keeps in expectation, not what this
+             * one path does: which closure a path picks is by sample weight, so a per-path stop
+             * swings from the whole weight to below zero where the other closures outweigh the
+             * alpha, which leaves soft edges noisy and even negative. A path that cannot go on
+             * stops here whole. */
+            const float weight = INTEGRATOR_STATE(state, path, deep_weight);
+            float stop = weight;
+            if (!(INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) {
+              const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+              stop = weight *
+                     (1.0f -
+                      fminf(safe_divide(average(throughput * surface_shader_transparency(&sd)),
+                                        average(throughput)),
+                            1.0f));
+            }
             const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
             ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
             ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
@@ -874,7 +889,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
                   sd.object,
                   depth,
                   depth,
-                  INTEGRATOR_STATE(state, path, deep_weight));
+                  stop);
             }
           }
         }

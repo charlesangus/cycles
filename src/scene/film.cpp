@@ -132,6 +132,7 @@ NODE_DEFINE(Film)
   SOCKET_INT(deep_max_samples, "Deep Max Samples", 16);
   SOCKET_INT(deep_peel, "Deep Peel", 0);
   SOCKET_FLOAT(deep_merge_threshold, "Deep Merge Threshold", 0.001f);
+  SOCKET_FLOAT(deep_volume_compression, "Deep Volume Compression", 4.0f);
   SOCKET_BOOLEAN(deep_opacity_only, "Deep Opacity Only", false);
 
   return type;
@@ -486,6 +487,11 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->deep_max_samples = deep_max_samples;
   kfilm->deep_peel = use_deep_output ? deep_peel : 0;
   kfilm->deep_merge_threshold = max(deep_merge_threshold, 0.0f);
+  /* Compression c in [0, 10] allows an error of 2^(c - 10) in opacity; 0 is lossless. */
+  const float volume_compression = clamp(deep_volume_compression, 0.0f, 10.0f);
+  kfilm->deep_volume_tolerance = (volume_compression > 0.0f) ?
+                                     powf(2.0f, volume_compression - 10.0f) :
+                                     0.0f;
   kfilm->deep_stride = deep_opacity_only ? 4 : 8;
   kfilm->deep_width = deep_width_;
   kfilm->deep_height = deep_height_;

@@ -151,7 +151,7 @@ bool IsSettingSocket(const std::string_view nodeName, const SocketType &socket)
   }
   // Deep output is switched on by binding the cycles:deep AOV, the only way its samples reach the
   // caller, and its opacity-only layout by that AOV's deepContent setting (HdCyclesSession);
-  // deep_max_samples, deep_merge_threshold and deep_peel stay settings
+  // deep_max_samples, deep_merge_threshold, deep_volume_compression and deep_peel stay settings
   if (nodeName == "film" &&
       (socket.name == "use_deep_output" || socket.name == "deep_opacity_only"))
   {

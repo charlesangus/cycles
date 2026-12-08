@@ -834,16 +834,32 @@ ccl_device Spectrum volume_emission_integrate(ccl_private VolumeShaderCoefficien
 #  ifdef __DEEP_OUTPUT__
 /* The most deep samples a volume segment of a camera ray is split into. */
 #    define VOLUME_DEEP_MAX_PIECES 16
+/* The most pieces a stretch of uniform density, or an octree segment, is first cut into. */
+#    define VOLUME_DEEP_MAX_FINE_PIECES 64
 
 /* A volume segment of a camera ray as deep samples, front to back. Piece k spans t_front[k] to
  * t_back[k], the part of the ray in it that can hold density, and transmittance[k] is the
- * transmittance of the ray from the segment's front to the back of piece k. Pieces are added in
- * order; past `most` of them the two together spanning the least are merged. */
+ * transmittance of the ray from the segment's front to the back of piece k. Fine pieces are added
+ * in order and join the last piece while the merged sample stays within `tolerance` of the
+ * transmittance at every boundary it takes in; past `most` pieces, the two neighbours whose merge
+ * errs least are merged. */
 struct VolumeDeepPieces {
   int num;
   int most;
+  /* Largest error in opacity a merge may leave; 0 keeps every piece. */
+  float tolerance;
+  /* Distance past which volumes end, like the background (volume_deep_far). */
+  float far;
   /* Spectral transmittance to the back of the last piece. */
   Spectrum transmittance_to_back;
+  /* The slopes over distance of the last piece's transmittance, linear and of its logarithm, that
+   * keep it within tolerance at the boundaries merged into it. A deep reader splits a volume
+   * sample exponentially; the linear bound keeps the opacity of a sample spread evenly enough
+   * over its depth that its light, shared out by opacity, stays where it was scattered. */
+  float linear_slope_min;
+  float linear_slope_max;
+  float log_slope_min;
+  float log_slope_max;
   float t_front[VOLUME_DEEP_MAX_PIECES];
   float t_back[VOLUME_DEEP_MAX_PIECES];
   float transmittance[VOLUME_DEEP_MAX_PIECES];
@@ -1748,32 +1764,156 @@ ccl_device_inline void volume_deep_pieces_init(KernelGlobals kg,
 {
   pieces.num = 0;
   pieces.most = clamp((int)kernel_data.film.deep_max_samples / 2, 1, VOLUME_DEEP_MAX_PIECES);
+  pieces.tolerance = fmaxf(kernel_data.film.deep_volume_tolerance, 0.0f);
+  pieces.far = volume_deep_far(kg);
   pieces.transmittance_to_back = one_spectrum();
+  pieces.linear_slope_min = -FLT_MAX;
+  pieces.linear_slope_max = FLT_MAX;
+  pieces.log_slope_min = -FLT_MAX;
+  pieces.log_slope_max = FLT_MAX;
+}
+
+ccl_device_inline float volume_deep_piece_front_transmittance(
+    const ccl_private VolumeDeepPieces &pieces, const int k)
+{
+  return (k > 0) ? pieces.transmittance[k - 1] : 1.0f;
+}
+
+/* The opacity of the fine pieces a stretch is cut into before merging: small enough that a piece
+ * of uniform density is within the tolerance of an even spread of its opacity. */
+ccl_device_inline float volume_deep_fine_opacity(const float tolerance)
+{
+  return fminf(0.5f, 2.0f * sqrtf(fmaxf(tolerance, 1.0f / 1024.0f)));
+}
+
+/* The error at a boundary (z, transmittance t) inside a sample running from (z0, t0) to (z1, t1),
+ * split linearly or exponentially. */
+ccl_device_inline float volume_deep_boundary_error(
+    const float z0, const float t0, const float z1, const float t1, const float z, const float t)
+{
+  const float length = z1 - z0;
+  if (!(length > 0.0f)) {
+    return fabsf(t - t1);
+  }
+  const float x = saturatef((z - z0) / length);
+  const float linear = t0 + (t1 - t0) * x;
+  const float exponential = (t0 > 0.0f) ? t0 * powf(fmaxf(t1, 0.0f) / t0, x) : 0.0f;
+  return fmaxf(fabsf(linear - t), fabsf(exponential - t));
+}
+
+/* Narrows the last piece's slopes to those within tolerance at the boundary (z, t) inside it, the
+ * piece starting at (z0, t0) with t0 above the tolerance. */
+ccl_device_inline void volume_deep_pieces_constrain(ccl_private VolumeDeepPieces &pieces,
+                                                    const float z0,
+                                                    const float t0,
+                                                    const float z,
+                                                    const float t)
+{
+  const float d = z - z0;
+  if (!(d > 0.0f)) {
+    return;
+  }
+  const float tolerance = pieces.tolerance;
+  pieces.linear_slope_min = fmaxf(pieces.linear_slope_min, (t - tolerance - t0) / d);
+  pieces.linear_slope_max = fminf(pieces.linear_slope_max, (t + tolerance - t0) / d);
+  pieces.log_slope_max = fminf(pieces.log_slope_max, logf((t + tolerance) / t0) / d);
+  if (t - tolerance > 0.0f) {
+    pieces.log_slope_min = fmaxf(pieces.log_slope_min, logf((t - tolerance) / t0) / d);
+  }
+}
+
+/* Whether the last piece, starting at (z0, t0), may end at (z1, t1). */
+ccl_device_inline bool volume_deep_pieces_admit(const ccl_private VolumeDeepPieces &pieces,
+                                                const float z0,
+                                                const float t0,
+                                                const float z1,
+                                                const float t1)
+{
+  const float d = z1 - z0;
+  if (!(d > 0.0f)) {
+    return true;
+  }
+  const float linear_slope = (t1 - t0) / d;
+  const float log_slope = (t1 > 0.0f) ? logf(t1 / t0) / d : -FLT_MAX;
+  return linear_slope >= pieces.linear_slope_min && linear_slope <= pieces.linear_slope_max &&
+         log_slope >= pieces.log_slope_min && log_slope <= pieces.log_slope_max;
 }
 
 /* Adds the part of the segment from t_front to t_back behind the pieces so far, with the
- * transmittance `transmittance` across it. */
+ * transmittance `transmittance` across it. Depths past the far clip count as the far clip. */
 ccl_device_inline void volume_deep_pieces_add(ccl_private VolumeDeepPieces &pieces,
                                               const float t_front,
                                               const float t_back,
                                               const Spectrum transmittance)
 {
   pieces.transmittance_to_back *= transmittance;
-  if (pieces.num == pieces.most) {
-    if (pieces.num == 1) {
-      pieces.t_back[0] = t_back;
-      pieces.transmittance[0] = average(pieces.transmittance_to_back);
+  const float t1 = average(pieces.transmittance_to_back);
+  const float far = pieces.far;
+  const float z_front = fminf(t_front, far);
+  const float z_back = fminf(t_back, far);
+
+  if (pieces.num > 0) {
+    const int last = pieces.num - 1;
+    const float z0 = fminf(pieces.t_front[last], far);
+    const float t0 = volume_deep_piece_front_transmittance(pieces, last);
+    const float t_last = pieces.transmittance[last];
+    /* Behind the far clip, or behind all but the tolerance of the transmittance, nothing more
+     * can be told apart. */
+    bool merge = !(z_front < far);
+    if (!merge && pieces.tolerance > 0.0f) {
+      if (t0 <= pieces.tolerance) {
+        merge = true;
+      }
+      else {
+        volume_deep_pieces_constrain(pieces, z0, t0, fminf(pieces.t_back[last], far), t_last);
+        volume_deep_pieces_constrain(pieces, z0, t0, z_front, t_last);
+        merge = volume_deep_pieces_admit(pieces, z0, t0, z_back, t1);
+      }
+    }
+    if (merge) {
+      pieces.t_back[last] = t_back;
+      pieces.transmittance[last] = t1;
       return;
     }
-    /* Merge the two neighbours spanning the least, which keeps the pieces near even. */
+  }
+
+  if (pieces.num == pieces.most) {
+    /* Out of pieces: merge the neighbours, the new piece among them, whose merge errs least at
+     * the boundary it removes. */
     int merge = 0;
-    float span = FLT_MAX;
-    for (int k = 0; k + 1 < pieces.num; k++) {
-      const float pair_span = pieces.t_back[k + 1] - pieces.t_front[k];
-      if (pair_span < span) {
-        span = pair_span;
+    float least = FLT_MAX;
+    for (int k = 0; k < pieces.num; k++) {
+      const bool with_new = (k + 1 == pieces.num);
+      const float z0 = fminf(pieces.t_front[k], far);
+      const float t0 = volume_deep_piece_front_transmittance(pieces, k);
+      const float z1 = with_new ? z_back : fminf(pieces.t_back[k + 1], far);
+      const float t_end = with_new ? t1 : pieces.transmittance[k + 1];
+      const float z_gap = with_new ? z_front : fminf(pieces.t_front[k + 1], far);
+      const float t_mid = pieces.transmittance[k];
+      const float error = fmaxf(
+          volume_deep_boundary_error(z0, t0, z1, t_end, fminf(pieces.t_back[k], far), t_mid),
+          volume_deep_boundary_error(z0, t0, z1, t_end, z_gap, t_mid));
+      if (error < least) {
+        least = error;
         merge = k;
       }
+    }
+    if (merge + 1 == pieces.num) {
+      const int last = pieces.num - 1;
+      const float z0 = fminf(pieces.t_front[last], far);
+      const float t0 = volume_deep_piece_front_transmittance(pieces, last);
+      const float t_last = pieces.transmittance[last];
+      pieces.linear_slope_min = -FLT_MAX;
+      pieces.linear_slope_max = FLT_MAX;
+      pieces.log_slope_min = -FLT_MAX;
+      pieces.log_slope_max = FLT_MAX;
+      if (t0 > pieces.tolerance) {
+        volume_deep_pieces_constrain(pieces, z0, t0, fminf(pieces.t_back[last], far), t_last);
+        volume_deep_pieces_constrain(pieces, z0, t0, z_front, t_last);
+      }
+      pieces.t_back[last] = t_back;
+      pieces.transmittance[last] = t1;
+      return;
     }
     pieces.t_back[merge] = pieces.t_back[merge + 1];
     pieces.transmittance[merge] = pieces.transmittance[merge + 1];
@@ -1784,32 +1924,49 @@ ccl_device_inline void volume_deep_pieces_add(ccl_private VolumeDeepPieces &piec
     }
     pieces.num--;
   }
+
   pieces.t_front[pieces.num] = t_front;
   pieces.t_back[pieces.num] = t_back;
-  pieces.transmittance[pieces.num] = average(pieces.transmittance_to_back);
+  pieces.transmittance[pieces.num] = t1;
   pieces.num++;
+  pieces.linear_slope_min = -FLT_MAX;
+  pieces.linear_slope_max = FLT_MAX;
+  pieces.log_slope_min = -FLT_MAX;
+  pieces.log_slope_max = FLT_MAX;
 }
 
-/* Adds t_front to t_back, of uniform optical depth optical_depth, as `num` equal pieces. Only the
- * part before the far clip is split; what lies past it goes in the last piece. */
-ccl_device_inline void volume_deep_pieces_add_uniform(KernelGlobals kg,
-                                                      ccl_private VolumeDeepPieces &pieces,
+/* Adds t_front to t_back, of uniform optical depth optical_depth, cut where its opacity rises by
+ * equal steps (volume_deep_fine_opacity). Only the part before the far clip is cut; what lies past
+ * it goes in the last cut. */
+ccl_device_inline void volume_deep_pieces_add_uniform(ccl_private VolumeDeepPieces &pieces,
                                                       const float t_front,
                                                       const float t_back,
-                                                      const Spectrum optical_depth,
-                                                      const int num)
+                                                      const Spectrum optical_depth)
 {
   const float length = t_back - t_front;
-  const float t_split = fminf(t_back, fmaxf(t_front, volume_deep_far(kg)));
-  if (!(length > 0.0f) || num <= 1 || !(t_split > t_front)) {
+  const float t_split = fminf(t_back, fmaxf(t_front, pieces.far));
+  const float density = average(optical_depth) / length;
+  int num = 1;
+  float opacity = 0.0f;
+  if (length > 0.0f && t_split > t_front && density > 0.0f &&
+      !(pieces.tolerance > 0.0f && average(pieces.transmittance_to_back) <= pieces.tolerance))
+  {
+    opacity = 1.0f - expf(-density * (t_split - t_front));
+    num = clamp((int)ceilf(opacity / volume_deep_fine_opacity(pieces.tolerance)),
+                1,
+                VOLUME_DEEP_MAX_FINE_PIECES);
+  }
+  if (num <= 1) {
     volume_deep_pieces_add(pieces, t_front, t_back, exp(-optical_depth));
     return;
   }
   float t = t_front;
   for (int k = 0; k < num; k++) {
-    const float t_next = (k + 1 < num) ?
-                             t_front + (t_split - t_front) * (float)(k + 1) / (float)num :
-                             t_back;
+    float t_next = t_back;
+    if (k + 1 < num) {
+      const float risen = opacity * (float)(k + 1) / (float)num;
+      t_next = clamp(t_front - logf(1.0f - risen) / density, t, t_split);
+    }
     volume_deep_pieces_add(pieces, t, t_next, exp(-optical_depth * ((t_next - t) / length)));
     t = t_next;
   }
@@ -1922,10 +2079,11 @@ ccl_device_inline void volume_write_deep_pieces(KernelGlobals kg,
   result.deep_back_slot = back_slot;
 }
 
-/* The camera ray's segment through a volume as deep pieces, from the first to the last octree
- * segment that can hold density, split into pieces of equal length. Marched on its own rather
- * than taken from the path's tracking, which stops where the path scatters or is terminated and
- * would leave the deep samples too transparent. */
+/* The camera ray's segment through a volume as deep pieces: each octree segment that can hold
+ * density is cut into lengths of at most volume_deep_fine_opacity by its majorant, and those
+ * merge as far as the tolerance lets them. Marched on its own rather than taken from the path's
+ * tracking, which stops where the path scatters or is terminated and would leave the deep samples
+ * too transparent. */
 ccl_device_inline void volume_deep_pieces_null_scattering(KernelGlobals kg,
                                                           const IntegratorState state,
                                                           const ccl_private Ray *ccl_restrict ray,
@@ -1937,38 +2095,7 @@ ccl_device_inline void volume_deep_pieces_null_scattering(KernelGlobals kg,
   path_state_rng_scramble(&rng_state, 0x5d1c7a3b);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-
-  /* The extent that can hold density, which the pieces split. */
-  float extent_front = -1.0f;
-  float extent_back = -1.0f;
-  {
-    RNGState extent_rng_state = rng_state;
-    OctreeTracing octree(ray->tmin);
-    if (!volume_octree_setup<false>(
-            kg, ray, sd, state, &extent_rng_state, path_visibility, path_flag, octree))
-    {
-      return;
-    }
-    for (int segment = 0; segment < VOLUME_MAX_STEPS; segment++) {
-      if (octree.sigma.max > 0.0f && !octree.t.is_empty()) {
-        if (extent_front < 0.0f) {
-          extent_front = octree.t.min;
-        }
-        extent_back = octree.t.max;
-      }
-      extent_rng_state.rng_offset += PRNG_BOUNCE_NUM;
-      if (!volume_octree_advance<false>(
-              kg, ray, sd, state, &extent_rng_state, path_visibility, path_flag, octree))
-      {
-        break;
-      }
-    }
-  }
-  if (extent_front < 0.0f) {
-    return;
-  }
-  const float split_back = fmaxf(extent_front, fminf(extent_back, volume_deep_far(kg)));
-  const float piece_length = (split_back - extent_front) / (float)pieces.most;
+  const float fine_optical_depth = -logf(1.0f - volume_deep_fine_opacity(pieces.tolerance));
 
   OctreeTracing octree(ray->tmin);
   if (!volume_octree_setup<false>(
@@ -1978,19 +2105,19 @@ ccl_device_inline void volume_deep_pieces_null_scattering(KernelGlobals kg,
   }
   for (int segment = 0; segment < VOLUME_MAX_STEPS; segment++) {
     if (octree.sigma.max > 0.0f && !octree.t.is_empty()) {
-      /* The segment's part in each piece it crosses. */
+      const float t_split = fminf(octree.t.max, fmaxf(octree.t.min, pieces.far));
+      int num = 1;
+      if (!(pieces.tolerance > 0.0f && average(pieces.transmittance_to_back) <= pieces.tolerance))
+      {
+        num = clamp((int)ceilf(octree.sigma.max * (t_split - octree.t.min) / fine_optical_depth),
+                    1,
+                    VOLUME_DEEP_MAX_FINE_PIECES);
+      }
+      const float part_length = (t_split - octree.t.min) / (float)num;
       float t_from = octree.t.min;
-      for (int part = 0; part < pieces.most && t_from < octree.t.max; part++) {
-        float t_to = octree.t.max;
-        if (piece_length > 0.0f && part + 1 < pieces.most) {
-          const float index = floorf((t_from - extent_front) / piece_length) + 1.0f;
-          if (index < (float)pieces.most) {
-            const float boundary = extent_front + piece_length * index;
-            if (boundary > t_from) {
-              t_to = fminf(t_to, boundary);
-            }
-          }
-        }
+      for (int part = 0; part < num; part++) {
+        const float t_to = (part + 1 < num) ? octree.t.min + part_length * (float)(part + 1) :
+                                              octree.t.max;
         const Spectrum transmittance = volume_transmittance<false>(kg,
                                                                    state,
                                                                    ray,
@@ -2050,12 +2177,8 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
 
 #  ifdef __DEEP_OUTPUT__
   if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
-    volume_deep_pieces_add_uniform(kg,
-                                   vstate.deep_pieces,
-                                   ray->tmin,
-                                   ray->tmax,
-                                   coeff.sigma_t * ray_length,
-                                   vstate.deep_pieces.most);
+    volume_deep_pieces_add_uniform(
+        vstate.deep_pieces, ray->tmin, ray->tmax, coeff.sigma_t * ray_length);
   }
 #  endif
 
@@ -2493,9 +2616,9 @@ ccl_device void volume_shadow_ray_marching(KernelGlobals kg,
 }
 
 #  ifdef __DEEP_OUTPUT__
-/* The camera ray's segment through a volume as deep pieces: a piece a step with any opacity, and
- * a volume of uniform density split evenly. Marched to the end of the ray, not just to where the
- * path scatters. */
+/* The camera ray's segment through a volume as deep pieces: a step with any opacity at a time,
+ * each cut by opacity as a stretch of uniform density (a volume of uniform density is one step).
+ * Marched to the end of the ray, not just to where the path scatters. */
 ccl_device_inline void volume_deep_pieces_ray_marching(KernelGlobals kg,
                                                        const IntegratorState state,
                                                        const ccl_private Ray *ccl_restrict ray,
@@ -2509,8 +2632,6 @@ ccl_device_inline void volume_deep_pieces_ray_marching(KernelGlobals kg,
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
 
-  /* A volume of uniform density is taken in one step. */
-  const bool uniform_density = (object_step_size == FLT_MAX);
   VolumeStep vstep;
   volume_step_init<false>(kg, rng_state, object_step_size, ray->tmin, ray->tmax, &vstep);
 
@@ -2519,8 +2640,7 @@ ccl_device_inline void volume_deep_pieces_ray_marching(KernelGlobals kg,
         kg, state, sd, path_visibility, path_flag);
     const float dt = vstep.t.length();
     if (average(volume_color_transmittance(sigma_t, dt)) < 1.0f - 1e-6f) {
-      volume_deep_pieces_add_uniform(
-          kg, pieces, vstep.t.min, vstep.t.max, sigma_t * dt, uniform_density ? pieces.most : 1);
+      volume_deep_pieces_add_uniform(pieces, vstep.t.min, vstep.t.max, sigma_t * dt);
     }
   }
 }

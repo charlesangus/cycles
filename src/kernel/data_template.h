@@ -164,8 +164,10 @@ KERNEL_STRUCT_MEMBER(film, float, deep_merge_threshold)
 /* Floats of a deep sample slot: 4 when only opacity is kept, 8 with light and object
  * (kernel/film/deep_write.h). */
 KERNEL_STRUCT_MEMBER(film, int, deep_stride)
+/* Largest error in opacity at which the pieces of a camera ray's volume segment merge into one
+ * deep sample, 0 to keep them all (kernel/integrator/shade_volume.h). */
+KERNEL_STRUCT_MEMBER(film, float, deep_volume_tolerance)
 /* Padding: keeps the 64-bit pointers below 8-byte aligned and KernelFilm a multiple of 16. */
-KERNEL_STRUCT_MEMBER(film, int, deep_pad2)
 KERNEL_STRUCT_MEMBER(film, int, deep_pad3)
 KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
 KERNEL_STRUCT_MEMBER(film, uint64_t, deep_samples_ptr)
