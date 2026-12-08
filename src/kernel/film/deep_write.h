@@ -25,13 +25,19 @@ CCL_NAMESPACE_BEGIN
  * not the pixel's mixed colour. `stop` sums the deep weight of the paths that ended there, and the
  * output driver turns stop / light per depth into deep alpha and colour (DeepOutputDriver).
  *
- * A path stops with its deep weight (path deep_weight, 1 from the camera): a surface it goes on
- * through transparently keeps all of it but the weight the path carries on with, which follows the
- * path's throughput as the colour pass's alpha does. A volume keeps all of it but the weight a
- * path going on through it carries on with, which follows its throughput the same way, shared out
- * among the volume's samples by their opacity. So the stops of each path add up to one minus the
- * throughput it carries out, which is the colour pass's alpha, whether a volume is crossed or
- * scattered in.
+ * A path stops with its deep weight (path deep_weight, 1 from the camera). Past each surface it
+ * goes on through transparently and each volume segment it crosses, it carries on with
+ * deep_transmitted, its throughput's share as the colour pass's alpha follows it, and the surface
+ * or segment keeps the rest, a volume's shared out among its samples by their opacity. So the
+ * stops of each path add up to one minus the throughput it carries out, which is the colour pass's
+ * alpha, whether a volume is crossed or scattered in.
+ *
+ * An estimator can raise a path's throughput (a volume's Russian roulette, chromatic null
+ * scattering, a closure evaluated in the transparent direction), which would take a negative
+ * stop. deep_weight is instead the lowest deep_transmitted the path has had: it never rises, so
+ * no stop is negative, and the path owes deep_transmitted - deep_weight back. It pays that off by
+ * stopping less at its next surfaces and segments, and a path that reaches a transparent
+ * background still owing gives it back from its last sample.
  * \{ */
 
 #ifdef __DEEP_OUTPUT__
@@ -262,8 +268,7 @@ ccl_device_inline void film_deep_add_light(KernelGlobals kg,
   atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_B], rgb.z);
 }
 
-/* The path carried on through the sample's surface (a transparent bounce) with deep weight
- * `weight`: the sample's stop gives that much back. */
+/* The sample's stop gives back `weight` of the path's deep weight. */
 ccl_device_inline void film_deep_pass_through(KernelGlobals kg,
                                               const uint32_t slot,
                                               const float weight)
@@ -274,6 +279,36 @@ ccl_device_inline void film_deep_pass_through(KernelGlobals kg,
   ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
   if (deep_samples) {
     atomic_add_and_fetch_float(&deep_samples[slot + DEEP_SLOT_STOP], -weight);
+  }
+}
+
+/* The camera path carries on past a surface or volume segment with deep_transmitted
+ * `continued`: it stops there with what of its deep weight that leaves. */
+ccl_device_inline float film_deep_stop(ConstIntegratorState state, const float continued)
+{
+  const float weight = INTEGRATOR_STATE(state, path, deep_weight);
+  return weight - fminf(weight, continued);
+}
+
+ccl_device_inline void film_deep_continue(IntegratorState state, const float continued)
+{
+  INTEGRATOR_STATE_WRITE(state, path, deep_weight) = fminf(
+      INTEGRATOR_STATE(state, path, deep_weight), continued);
+  INTEGRATOR_STATE_WRITE(state, path, deep_transmitted) = continued;
+}
+
+/* The camera path reached a transparent background, where the colour pass counts
+ * deep_transmitted as let through: it gives back what it stopped beyond that. */
+ccl_device_inline void film_deep_reach_transparent_background(KernelGlobals kg,
+                                                              ConstIntegratorState state)
+{
+  if (!kernel_data.film.use_deep_output || INTEGRATOR_STATE(state, path, bounce) != 0) {
+    return;
+  }
+  const float owed = INTEGRATOR_STATE(state, path, deep_transmitted) -
+                     INTEGRATOR_STATE(state, path, deep_weight);
+  if (owed > 0.0f) {
+    film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot), owed);
   }
 }
 

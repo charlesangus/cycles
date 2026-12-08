@@ -603,19 +603,17 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   if ((label & LABEL_TRANSPARENT) && kernel_data.film.use_deep_output &&
       INTEGRATOR_STATE(state, path, bounce) == 0)
   {
-    /* The transparent closure is picked by sample weight and the throughput makes up the
-     * difference: the path goes on with the share of its deep weight its throughput kept, and the
-     * sample here keeps the rest. Per path the stops then add up to one minus the throughput that
-     * reaches a transparent background, which is the colour pass's alpha. The sample weights were
-     * set so that share is the whole weight; the bound keeps an evaluation of the other closures
-     * in the transparent direction from taking back more than the sample holds. */
+    /* The path carries on with its throughput's share and the sample here keeps the rest
+     * (film_deep_stop). The sample weights were set so that share is the whole weight, but an
+     * evaluation of the other closures in the transparent direction can raise it. */
     const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-    const float deep_weight = INTEGRATOR_STATE(state, path, deep_weight);
-    const float weight = fminf(
-        deep_weight * safe_divide(average(throughput * bsdf_weight), average(throughput)),
-        deep_weight);
-    film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot), weight);
-    INTEGRATOR_STATE_WRITE(state, path, deep_weight) = weight;
+    const float continued = INTEGRATOR_STATE(state, path, deep_transmitted) *
+                            safe_divide(average(throughput * bsdf_weight), average(throughput));
+    film_deep_pass_through(kg,
+                           INTEGRATOR_STATE(state, path, deep_slot),
+                           INTEGRATOR_STATE(state, path, deep_weight) -
+                               film_deep_stop(state, continued));
+    film_deep_continue(state, continued);
   }
 #endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;

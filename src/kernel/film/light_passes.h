@@ -697,6 +697,9 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
 
   if (is_transparent_background_ray) {
     film_write_transparent(kg, path_flag, transparent, buffer);
+#ifdef __DEEP_OUTPUT__
+    film_deep_reach_transparent_background(kg, state);
+#endif
   }
   else {
     const int sample = INTEGRATOR_STATE(state, path, sample);

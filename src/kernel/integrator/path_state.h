@@ -47,6 +47,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, deep_slot) = 0xFFFFFFFFu;
   INTEGRATOR_STATE_WRITE(state, path, deep_weight) = 1.0f;
+  INTEGRATOR_STATE_WRITE(state, path, deep_transmitted) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, deep_peeled) = 0;
   INTEGRATOR_STATE_WRITE(state, path, deep_peel_object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = 0;
