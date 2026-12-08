@@ -23,6 +23,12 @@ HdCyclesVolume::HdCyclesVolume(const SdfPath &rprimId) : HdCyclesGeometry(rprimI
 
 HdCyclesVolume::~HdCyclesVolume() = default;
 
+bool HdCyclesVolume::CarriesMotion() const
+{
+  return _geom->attributes.find(ATTR_STD_VOLUME_VELOCITY) != nullptr &&
+         _geom->get_velocity_scale() != 0.0f;
+}
+
 HdDirtyBits HdCyclesVolume::GetInitialDirtyBitsMask() const
 {
   HdDirtyBits bits = HdCyclesGeometry::GetInitialDirtyBitsMask();
@@ -54,6 +60,8 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
       }
     }
 
+    _velocityField = false;
+    _velocityFieldPath = SdfPath();
     for (const TfToken &fieldName : bindings.GetVolumeFieldBindingNames()) {
       auto pathDs = bindings.GetVolumeFieldBinding(fieldName);
       if (!pathDs) {
@@ -84,6 +92,8 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
         }
         else if (name == Attribute::standard_name(ATTR_STD_VOLUME_VELOCITY)) {
           std = ATTR_STD_VOLUME_VELOCITY;
+          _velocityField = true;
+          _velocityFieldPath = fieldId;
         }
 
         // Skip attributes that are not needed
@@ -111,8 +121,8 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
 
   /* Velocity fields are in units per second, and Cycles advects a volume by velocity times its
    * scale over the whole shutter. */
-  _geom->set_velocity_scale(
-      float((_shutterClose - _shutterOpen) / GetTimeCodesPerSecond(sceneDelegate)));
+  _velocityTimeCodesPerSecond = GetTimeCodesPerSecond(sceneDelegate);
+  _geom->set_velocity_scale(float((_shutterClose - _shutterOpen) / _velocityTimeCodesPerSecond));
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

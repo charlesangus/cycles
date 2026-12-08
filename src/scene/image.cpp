@@ -101,6 +101,11 @@ bool ImageHandle::empty() const
   return image_texture == nullptr;
 }
 
+bool ImageHandle::loaded() const
+{
+  return image_texture != nullptr && !image_texture->need_load;
+}
+
 int ImageHandle::num_tiles() const
 {
   if (image_texture && image_texture->type == ImageTexture::UDIM) {

@@ -19,6 +19,7 @@
 #include <pxr/imaging/hd/renderBuffer.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -335,6 +336,172 @@ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
   if (renderBuffer == _displayAovBinding.renderBuffer) {
     _displayAovBinding.renderBuffer = nullptr;
   }
+}
+
+namespace {
+
+/* A read that failed under load, as OpenVDB's may, is tried again this many times before the
+ * failure stands; a file that is broken for good is not read again at every sync. */
+const int kFieldLoadRetries = 2;
+
+const int kFieldRetryPasses = 3;
+
+}  // namespace
+
+uint64_t HdCyclesSession::BeginFieldLoad(const SdfPath &field)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  FieldLoad &state = _fieldLoadsByPath[field];
+  if (!state.retrying) {
+    state.failedLoads = 0;
+  }
+  state.load = ++_fieldLoads;
+  state.loading = true;
+  state.retryDue = false;
+  state.retrying = false;
+  state.retryPasses = 0;
+  return state.load;
+}
+
+void HdCyclesSession::EndFieldLoad(const SdfPath &field,
+                                   const uint64_t load,
+                                   const std::string &failure,
+                                   const std::string &absence)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  const auto found = _fieldLoadsByPath.find(field);
+  if (found == _fieldLoadsByPath.end() || found->second.load != load) {
+    return;
+  }
+  FieldLoad &state = found->second;
+  state.loading = false;
+  state.absence = failure.empty() ? absence : std::string();
+  if (failure.empty()) {
+    if (!state.failure.empty()) {
+      _fieldLoadFailuresRecovered.push_back(field.GetString() + ": " + state.failure);
+    }
+    state.failure.clear();
+    state.failedLoads = 0;
+    return;
+  }
+  state.failure = failure;
+  ++state.failedLoads;
+  state.retryDue = state.failedLoads <= kFieldLoadRetries;
+}
+
+void HdCyclesSession::ForgetField(const SdfPath &field)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  _fieldLoadsByPath.erase(field);
+}
+
+std::vector<std::string> HdCyclesSession::GetFieldLoadFailures() const
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  std::vector<std::string> failures;
+  for (const auto &entry : _fieldLoadsByPath) {
+    if (!entry.second.failure.empty()) {
+      failures.push_back(entry.first.GetString() + ": " + entry.second.failure);
+    }
+  }
+  return failures;
+}
+
+std::vector<std::string> HdCyclesSession::GetFieldsAbsent() const
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  std::vector<std::string> absent;
+  for (const auto &entry : _fieldLoadsByPath) {
+    if (!entry.second.absence.empty()) {
+      absent.push_back(entry.first.GetString() + ": " + entry.second.absence);
+    }
+  }
+  return absent;
+}
+
+bool HdCyclesSession::FieldMissing(const SdfPath &field) const
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  const auto found = _fieldLoadsByPath.find(field);
+  return found != _fieldLoadsByPath.end() &&
+         (!found->second.failure.empty() || !found->second.absence.empty());
+}
+
+std::vector<std::string> HdCyclesSession::GetFieldLoadFailuresRecovered() const
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  return _fieldLoadFailuresRecovered;
+}
+
+SdfPathVector HdCyclesSession::TakeFieldRetries()
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  SdfPathVector fields;
+  for (auto &entry : _fieldLoadsByPath) {
+    if (entry.second.retryDue) {
+      entry.second.retryDue = false;
+      entry.second.retrying = true;
+      entry.second.retryPasses = 0;
+      fields.push_back(entry.first);
+    }
+  }
+  return fields;
+}
+
+void HdCyclesSession::EndFieldRetries(const SdfPathVector &fields)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  for (const SdfPath &field : fields) {
+    const auto found = _fieldLoadsByPath.find(field);
+    if (found != _fieldLoadsByPath.end()) {
+      found->second.retrying = false;
+    }
+  }
+}
+
+void HdCyclesSession::CountFieldRetryPass()
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  for (auto &entry : _fieldLoadsByPath) {
+    FieldLoad &state = entry.second;
+    if (state.retrying && ++state.retryPasses >= kFieldRetryPasses) {
+      state.retrying = false;
+    }
+  }
+}
+
+void HdCyclesSession::SetTestFieldLoadFailures(const std::string &spec)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  _testFieldLoadFailures = spec;
+  _testFieldLoadsFailed = 0;
+}
+
+bool HdCyclesSession::TestFieldLoadFails(const std::string &gridName)
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  const size_t nameEnd = _testFieldLoadFailures.find(':');
+  if (nameEnd == std::string::npos || _testFieldLoadFailures.compare(0, nameEnd, gridName) != 0) {
+    return false;
+  }
+  const int count = std::atoi(_testFieldLoadFailures.c_str() + nameEnd + 1);
+  if (_testFieldLoadsFailed >= count) {
+    return false;
+  }
+  ++_testFieldLoadsFailed;
+  return true;
+}
+
+bool HdCyclesSession::FieldRetryPending() const
+{
+  const thread_scoped_lock lock(_fieldMutex);
+  for (const auto &entry : _fieldLoadsByPath) {
+    const FieldLoad &state = entry.second;
+    if (state.retryDue || state.retrying || (state.loading && !state.failure.empty())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

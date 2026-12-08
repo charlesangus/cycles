@@ -63,6 +63,21 @@ HdCyclesAovPass HdCyclesPassForAov(const PXR_NS::TfToken &aovName);
  * groups and primvars are named by the scene, so they are not listed. */
 const PXR_NS::TfTokenVector &HdCyclesAovNames();
 
+/* What the session's latest reset was asked to render, taken as the render pass asked for it. A
+ * client that checks a converged frame against its own request reads it from the render stats. */
+struct HdCyclesResetRecord {
+  uint64_t reset = 0;
+  float motionShutterOpen = 0.0f;
+  float motionShutterClose = 0.0f;
+  bool motionBlur = false;
+  /* The rate the volumes carrying velocity scaled it by, or the scene's when none does. */
+  double timeCodesPerSecond = 0.0;
+  /* Volumes whose velocity field is bound and was not found absent or failed to load: a grid
+   * that is not there is reported as such, not as a volume that did not move. */
+  int volumesWithVelocityField = 0;
+  int volumesWithMotion = 0;
+};
+
 class HdCyclesSession final : public PXR_NS::HdRenderParam {
  public:
   HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes);
@@ -204,6 +219,68 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return ret;
   }
 
+  HdCyclesResetRecord GetResetRecord() const
+  {
+    const CCL_NS::thread_scoped_lock lock(_recordMutex);
+    return _resetRecord;
+  }
+
+  void SetResetRecord(const HdCyclesResetRecord &record)
+  {
+    const CCL_NS::thread_scoped_lock lock(_recordMutex);
+    _resetRecord = record;
+  }
+
+  /* A field's grid is read as it syncs but only known to render once the image manager loaded it
+   * on the session thread, so each sync begins a load whose outcome arrives later. Outcomes of a
+   * load a later sync replaced are dropped. */
+  uint64_t BeginFieldLoad(const PXR_NS::SdfPath &field);
+
+  /* A failure is a read that went wrong; an absence is a file or grid that is not there, which
+   * renders the volume without the grid as its data says, and is not read again. Both empty is a
+   * grid that loaded. */
+  void EndFieldLoad(const PXR_NS::SdfPath &field,
+                    uint64_t load,
+                    const std::string &failure,
+                    const std::string &absence);
+
+  void ForgetField(const PXR_NS::SdfPath &field);
+
+  /* "<field path>: <failure>" for each field whose latest load failed. */
+  std::vector<std::string> GetFieldLoadFailures() const;
+
+  /* "<field path>: <absence>" for each field whose latest load found no file or no grid. */
+  std::vector<std::string> GetFieldsAbsent() const;
+
+  /* Whether the field's latest load failed or found nothing to read. */
+  bool FieldMissing(const PXR_NS::SdfPath &field) const;
+
+  /* "<field path>: <failure>" for each failure a later load of its field recovered from, since
+   * the session began. */
+  std::vector<std::string> GetFieldLoadFailuresRecovered() const;
+
+  /* The fields due to be read again, which are then no longer due. */
+  PXR_NS::SdfPathVector TakeFieldRetries();
+
+  /* Ends the retries of fields taken that nothing could dirty: their failure stands. */
+  void EndFieldRetries(const PXR_NS::SdfPathVector &fields);
+
+  /* Called once a render pass. A field taken for a retry syncs at the next pass; one that has not
+   * begun a load a few passes on never will, and its failure stands rather than holding back
+   * convergence for good. */
+  void CountFieldRetryPass();
+
+  /* "<grid name>:<count>" fails the first <count> reads of grids of that name in this session, as
+   * a read may fail under load. Set before the fields sync, on the thread that syncs them. */
+  void SetTestFieldLoadFailures(const std::string &spec);
+
+  /* Whether the test spec fails this read of a grid of that name. */
+  bool TestFieldLoadFails(const std::string &gridName);
+
+  /* Whether a failed field is due to be read again or is being read again: a frame converged
+   * before then lacks its grid. */
+  bool FieldRetryPending() const;
+
   CCL_NS::Session *session;
   bool keep_nodes;
 
@@ -238,6 +315,26 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   float _motionShutterClose = 0.0f;
   mutable CCL_NS::thread_mutex _rejectionsMutex;
   mutable std::map<PXR_NS::SdfPath, std::vector<std::string>> _materialRejections;
+
+  mutable CCL_NS::thread_mutex _recordMutex;
+  HdCyclesResetRecord _resetRecord;
+
+  struct FieldLoad {
+    uint64_t load = 0;
+    bool loading = false;
+    std::string failure;
+    std::string absence;
+    int failedLoads = 0;
+    bool retryDue = false;
+    bool retrying = false;
+    int retryPasses = 0;
+  };
+  mutable CCL_NS::thread_mutex _fieldMutex;
+  uint64_t _fieldLoads = 0;
+  std::map<PXR_NS::SdfPath, FieldLoad> _fieldLoadsByPath;
+  std::vector<std::string> _fieldLoadFailuresRecovered;
+  std::string _testFieldLoadFailures;
+  int _testFieldLoadsFailed = 0;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

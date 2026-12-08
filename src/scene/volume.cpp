@@ -671,23 +671,43 @@ void GeometryManager::create_volume_mesh(const Scene *scene, Volume *volume, Pro
   const float frame_time = scene->camera->get_kernel_motion_frame_time();
   const float shutter_reach = max(fabsf(frame_time), fabsf(1.0f - frame_time));
 
-  for (Attribute &attr : volume->attributes.attributes) {
+  for (auto it = volume->attributes.attributes.begin(); it != volume->attributes.attributes.end();)
+  {
+    Attribute &attr = *it;
     if (attr.element != ATTR_ELEMENT_VOXEL) {
+      ++it;
       continue;
     }
 
     ImageHandle &handle = attr.data_voxel_for_write();
 
     if (handle.empty()) {
+      ++it;
       continue;
     }
 
     /* Create NanoVDB grid handle from image memory. */
     device_image *image = handle.vdb_image_memory();
     if (image == nullptr || image->host_pointer == nullptr ||
-        image->info.data_type == IMAGE_DATA_TYPE_NANOVDB_EMPTY ||
         !is_nanovdb_type(image->info.data_type))
     {
+      /* A grid that failed to load has no image info, so the kernel could only read it as the
+       * missing-image colour, which as a velocity would advect the volume by a made-up vector.
+       * The object flags are worked out again after the mesh, so a volume whose velocity went
+       * this way stops carrying motion too. A load cut short by a cancel is not a failure: it is
+       * loaded again at the next update. */
+      if (handle.loaded()) {
+        volume->attributes.remove(it++);
+        scene->object_manager->need_flags_update = true;
+      }
+      else {
+        ++it;
+      }
+      continue;
+    }
+    ++it;
+
+    if (image->info.data_type == IMAGE_DATA_TYPE_NANOVDB_EMPTY) {
       continue;
     }
 

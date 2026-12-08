@@ -23,6 +23,8 @@ class HdCyclesField final : public PXR_NS::HdField {
             PXR_NS::HdRenderParam *renderParam,
             PXR_NS::HdDirtyBits *dirtyBits) override;
 
+  void Finalize(PXR_NS::HdRenderParam *renderParam) override;
+
   CCL_NS::ImageHandle GetImageHandle() const
   {
     return _handle;

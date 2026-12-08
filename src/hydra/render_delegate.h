@@ -25,7 +25,8 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((maxSubdivisionLevel, "natron:maxSubdivisionLevel")) \
     ((adaptiveSpace, "natron:adaptiveSpace")) \
     ((dicingCamera, "natron:dicingCamera")) \
-    ((matchLightLevels, "natron:matchLightLevels"))
+    ((matchLightLevels, "natron:matchLightLevels")) \
+    ((testFieldLoadFailures, "natron:testFieldLoadFailures"))
 // clang-format on
 
 TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
