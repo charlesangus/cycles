@@ -1064,6 +1064,50 @@ ccl_device Spectrum surface_shader_alpha(const ccl_private ShaderData *sd)
   return alpha;
 }
 
+#ifdef __DEEP_OUTPUT__
+/* Scales the sample weights of the closures other than the transparent one so that a camera path
+ * goes through with the probability the surface lets through, weighted by the path's throughput
+ * as its deep weight is. A path that goes through then keeps its whole deep weight and one that
+ * does not stops whole, so no deep stop goes below zero, and the stops still add up per path to
+ * the colour pass's alpha. The other closures keep their ratios, and every estimator reads the
+ * same sample weights, so the colour stays unbiased. */
+ccl_device void surface_shader_deep_pick_transparent_by_transparency(ccl_private ShaderData *sd,
+                                                                     const Spectrum throughput)
+{
+  if (!(sd->flag & SD_TRANSPARENT)) {
+    return;
+  }
+  const float transmitted = safe_divide(average(throughput * surface_shader_transparency(sd)),
+                                        average(throughput));
+  if (!(transmitted > 0.0f && transmitted < 1.0f)) {
+    return;
+  }
+  float transparent_weight = 0.0f;
+  float other_weight = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (sc->type == CLOSURE_BSDF_TRANSPARENT_ID) {
+      transparent_weight += sc->sample_weight;
+    }
+    else if (CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
+      other_weight += sc->sample_weight;
+    }
+  }
+  /* Without another closure every path goes through, and the stop is the deep weight its
+   * throughput gave up. */
+  if (!(transparent_weight > 0.0f && other_weight > 0.0f)) {
+    return;
+  }
+  const float scale = transparent_weight * (1.0f - transmitted) / (transmitted * other_weight);
+  for (int i = 0; i < sd->num_closure; i++) {
+    ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (sc->type != CLOSURE_BSDF_TRANSPARENT_ID && CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
+      sc->sample_weight *= scale;
+    }
+  }
+}
+#endif
+
 ccl_device Spectrum surface_shader_diffuse(KernelGlobals kg, const ccl_private ShaderData *sd)
 {
   Spectrum eval = zero_spectrum();

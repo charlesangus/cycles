@@ -164,11 +164,12 @@ void DeepRenderBuffers::sort_and_merge(vector<DeepSampleData> &samples) const
       DeepSampleData &prev = samples[w - 1];
       const bool prev_volume = prev.z_back > prev.z + deep_volume_depth_epsilon;
       const bool cur_volume = cur.z_back > cur.z + deep_volume_depth_epsilon;
-      /* As the kernel merges (deep_same_depth in kernel/film/deep_write.h). */
-      const bool close = std::abs(cur.z - prev.z) < depth_merge_threshold_ ||
-                         (prev_volume && std::min(prev.z_back, cur.z_back) - cur.z >
-                                             0.5f * std::min(prev.z_back - prev.z,
-                                                             cur.z_back - cur.z));
+      /* As the kernel merges (deep_same_depth in kernel/film/deep_write.h): volume pieces by
+       * overlap alone. */
+      const bool close = prev_volume ?
+                             std::min(prev.z_back, cur.z_back) - cur.z >
+                                 0.5f * std::min(prev.z_back - prev.z, cur.z_back - cur.z) :
+                             std::abs(cur.z - prev.z) < depth_merge_threshold_;
       if (prev_volume == cur_volume && close) {
         bool found = false;
         for (std::pair<uint32_t, float> &entry : object_stops) {

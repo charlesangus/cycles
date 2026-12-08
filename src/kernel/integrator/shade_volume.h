@@ -1980,13 +1980,30 @@ ccl_device_inline bool volume_deep_pieces_opaque(KernelGlobals kg,
          kernel_data.film.deep_samples_ptr && kernel_data.film.deep_sample_counts_ptr;
 }
 
-/* Writes the camera ray's segment as a deep sample a piece, front to back: the path stops in
- * piece k with its deep weight times the transmittance in front of it less that to its back, so
- * the pieces' stops add up to the weight times the segment's opacity. A piece too transparent to
- * matter hands its share on to the one behind it. emission, the light the segment sent towards
- * the camera, is shared out over the pieces as their stops are, as a uniform volume emits it.
- * result.deep_*_slot gets the samples holding the direct and indirect scatter positions, whose
- * light goes to them, and the back sample, which a path going on through the volume keeps. */
+/* The deep weight a camera path carries on with past the volume segment result integrated: none
+ * when it scattered there, else the share its throughput kept, as the colour pass's alpha follows
+ * the throughput. The bound keeps the segment's stop from going below zero. */
+ccl_device_inline float volume_deep_continued_weight(
+    const IntegratorState state, const ccl_private VolumeIntegrateResult &result)
+{
+  if (result.indirect_scatter) {
+    return 0.0f;
+  }
+  return INTEGRATOR_STATE(state, path, deep_weight) *
+         fminf(safe_divide(average(result.indirect_throughput),
+                           average(INTEGRATOR_STATE(state, path, throughput))),
+               1.0f);
+}
+
+/* Writes the camera ray's segment as a deep sample a piece, front to back. The path stops in the
+ * segment with the deep weight it does not carry on with (volume_deep_continued_weight), so its
+ * stops telescope to the colour pass's alpha as a surface's do, and that is shared out over the
+ * pieces by their share of the segment's opacity: the transmittance in front of a piece less that
+ * to its back. A piece too transparent to matter hands its share on to the one behind it.
+ * emission, the light the segment sent towards the camera, is shared out over the pieces the same
+ * way, as a uniform volume emits it. result.deep_*_slot gets the samples holding the direct and
+ * indirect scatter positions, whose light goes to them, and the back sample, which a path going
+ * on through the volume keeps. */
 ccl_device_inline void volume_write_deep_pieces(KernelGlobals kg,
                                                 const IntegratorState state,
                                                 const ccl_private Ray *ccl_restrict ray,
@@ -2002,7 +2019,8 @@ ccl_device_inline void volume_write_deep_pieces(KernelGlobals kg,
   ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                 kernel_data.film.deep_sample_counts_ptr;
   const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-  const float weight = INTEGRATOR_STATE(state, path, deep_weight);
+  const float stop = INTEGRATOR_STATE(state, path, deep_weight) -
+                     volume_deep_continued_weight(state, result);
   const float far = volume_deep_far(kg);
 
   /* Transmittances that never rise towards the back, ending at the segment's. */
@@ -2053,8 +2071,14 @@ ccl_device_inline void volume_write_deep_pieces(KernelGlobals kg,
     /* Volumes with no surface behind them end at the far clip, like the background. */
     const float z_front = camera_z_depth(kg, ray->P + ray->D * fminf(piece_front, far));
     const float z_back = camera_z_depth(kg, ray->P + ray->D * fminf(t_back, far));
-    const uint32_t slot = film_write_deep_sample_volume(
-        kg, pixel_index, deep_samples, deep_sample_counts, object, share * weight, z_front, z_back);
+    const uint32_t slot = film_write_deep_sample_volume(kg,
+                                                        pixel_index,
+                                                        deep_samples,
+                                                        deep_sample_counts,
+                                                        object,
+                                                        stop * (share / opacity),
+                                                        z_front,
+                                                        z_back);
     if (slot == DEEP_SLOT_NONE) {
       continue;
     }
@@ -3361,11 +3385,8 @@ volume_integrate_event(KernelGlobals kg,
   }
 #  ifdef __DEEP_OUTPUT__
   else if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
-    /* Going on through the volume, the camera path keeps the share of its weight its throughput
-     * kept: on average the volume's transmittance, so the volume's opacity and what lies behind it
-     * add up to the path's weight. */
-    INTEGRATOR_STATE_WRITE(state, path, deep_weight) *= safe_divide(
-        average(result.indirect_throughput), average(INTEGRATOR_STATE(state, path, throughput)));
+    /* What the volume's samples did not keep. */
+    INTEGRATOR_STATE_WRITE(state, path, deep_weight) = volume_deep_continued_weight(state, result);
   }
 #  endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) = result.indirect_throughput;
