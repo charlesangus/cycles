@@ -19,6 +19,8 @@
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
+struct HdCyclesResetRecord;
+
 class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
  public:
   HdCyclesRenderPass(PXR_NS::HdRenderIndex *index,
@@ -47,6 +49,9 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
   /* Turns the integrator's motion blur on or off for rendering through the camera, and returns
    * whether it is on. */
   bool SetMotionBlur(CCL_NS::Scene *scene, const PXR_NS::HdCamera *camera) const;
+  /* What the reset just asked for renders. The caller holds the scene lock. */
+  HdCyclesResetRecord ResetRecord(bool motionBlur) const;
+
   /* Dirties the rprims _Sync or _Execute found stale, and returns whether there were any. */
   bool ResyncRprims();
 

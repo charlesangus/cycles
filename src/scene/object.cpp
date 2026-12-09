@@ -1037,6 +1037,14 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
       object_flag[object->index] &= ~SD_OBJECT_SHADOW_CATCHER;
     }
 
+    /* Building the volume mesh drops a velocity grid that failed to load, after the object was
+     * flagged as moving. */
+    if (object->geometry->is_volume() &&
+        !object->geometry->attributes.find(ATTR_STD_VOLUME_VELOCITY))
+    {
+      object_flag[object->index] &= ~SD_OBJECT_HAS_VOLUME_MOTION;
+    }
+
     /* Corner normals might get removed by subdivision and displacement. */
     if (object->geometry->attributes.find(ATTR_STD_CORNER_NORMAL)) {
       object_flag[object->index] |= SD_OBJECT_HAS_CORNER_NORMALS;

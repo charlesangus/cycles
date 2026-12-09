@@ -26,7 +26,9 @@
 #include "session/deep_output_driver.h"
 #include "session/session.h"
 
+#include <pxr/base/gf/vec2f.h>
 #include <pxr/base/tf/getenv.h>
+#include <pxr/base/vt/types.h>
 #include <pxr/imaging/hgi/tokens.h>
 
 #include <optional>
@@ -450,6 +452,13 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
     status += " | " + substatus;
   }
 
+  const HdCyclesResetRecord record = _renderParam->GetResetRecord();
+  const std::vector<std::string> failures = _renderParam->GetFieldLoadFailures();
+  const std::vector<std::string> recovered = _renderParam->GetFieldLoadFailuresRecovered();
+  const std::vector<std::string> absent = _renderParam->GetFieldsAbsent();
+
+  /* What the last reset rendered, so that a host can tell a converged frame of the scene it asked
+   * for from one rendered without what it asked for. */
   return {{"rendererName", VtValue("Cycles")},
           {"rendererVersion", VtValue(GfVec3i(0, 0, 0))},
           {"percentDone", VtValue(floor_to_int(fractionDone * 100))},
@@ -462,6 +471,17 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"resetsRequested", VtValue(_renderParam->session->get_reset_requests())},
           {"resetsWritten", VtValue(_renderParam->resetsWritten.load())},
           {"resetsConverged", VtValue(_renderParam->resetsConverged.load())},
+          {"renderedReset", VtValue(record.reset)},
+          {"motionShutter", VtValue(GfVec2f(record.motionShutterOpen, record.motionShutterClose))},
+          {"motionBlur", VtValue(record.motionBlur)},
+          {"timeCodesPerSecond", VtValue(record.timeCodesPerSecond)},
+          {"volumesWithVelocityField", VtValue(record.volumesWithVelocityField)},
+          {"volumesWithMotion", VtValue(record.volumesWithMotion)},
+          {"fieldLoadFailures", VtValue(VtStringArray(failures.begin(), failures.end()))},
+          {"fieldLoadFailuresRecovered",
+           VtValue(VtStringArray(recovered.begin(), recovered.end()))},
+          {"fieldLoadRetryPending", VtValue(_renderParam->FieldRetryPending())},
+          {"fieldsAbsent", VtValue(VtStringArray(absent.begin(), absent.end()))},
           {"aovNames", VtValue(HdCyclesAovNames())},
           {"deepBytes", VtValue(deepBytes)},
           {"natron:materialRejections", VtValue(_renderParam->GetMaterialRejections())}};
@@ -597,6 +617,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     session->params.sample_subset_length = Integrator::MAX_SAMPLES;
     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
     ++_settingsVersion;
+  }
+  else if (key == HdCyclesRenderSettingsTokens->testFieldLoadFailures) {
+    _renderParam->SetTestFieldLoadFailures(
+        VtValue::Cast<std::string>(value).GetWithDefault(std::string()));
   }
   else if (key == HdCyclesRenderSettingsTokens->matchLightLevels) {
     const bool match = value.IsEmpty() ? true :

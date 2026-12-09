@@ -75,6 +75,7 @@ class ImageHandle {
   void clear();
 
   bool empty() const;
+  bool loaded() const;
   int num_tiles() const;
 
   ImageMetaData metadata(Progress &progress);

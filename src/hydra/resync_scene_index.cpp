@@ -7,6 +7,7 @@
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/imaging/hd/changeTracker.h>
 #include <pxr/imaging/hd/dirtyBitsTranslator.h>
+#include <pxr/imaging/hd/field.h>
 #include <pxr/imaging/hd/filteringSceneIndex.h>
 #include <pxr/imaging/hd/meshSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
@@ -134,9 +135,7 @@ void MarkRprimsDirty(HdRenderIndex *index, const HdDirtyBits bits)
   for (const SdfPath &id : index->GetRprimIds()) {
     entries.emplace_back(id, locators);
   }
-  if (!entries.empty()) {
-    resync->DirtyPrims(entries);
-  }
+  resync->DirtyPrims(entries);
 }
 
 void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
@@ -155,9 +154,40 @@ void MarkSubdivisionMeshesDirty(HdRenderIndex *index)
       entries.emplace_back(id, locators);
     }
   }
-  if (!entries.empty()) {
-    resync->DirtyPrims(entries);
+  resync->DirtyPrims(entries);
+}
+
+SdfPathVector MarkFieldsDirty(HdRenderIndex *index, const SdfPathVector &fields)
+{
+  SdfPathVector dirtied;
+  ResyncSceneIndex *const resync = FindResyncSceneIndex(index);
+  if (!resync || fields.empty()) {
+    return dirtied;
   }
+  const HdSceneIndexBaseRefPtr terminal = index->GetTerminalSceneIndex();
+  HdSceneIndexObserver::DirtiedPrimEntries entries;
+  for (const SdfPath &id : fields) {
+    HdDataSourceLocatorSet locators;
+    HdDirtyBitsTranslator::BprimDirtyBitsToLocatorSet(
+        terminal->GetPrim(id).primType, HdField::DirtyParams, &locators);
+    if (!locators.IsEmpty()) {
+      entries.emplace_back(id, locators);
+      dirtied.push_back(id);
+    }
+  }
+  if (dirtied.empty()) {
+    return dirtied;
+  }
+  HdDataSourceLocatorSet volumeLocators;
+  HdDirtyBitsTranslator::RprimDirtyBitsToLocatorSet(
+      HdPrimTypeTokens->volume, HdChangeTracker::DirtyVolumeField, &volumeLocators);
+  for (const SdfPath &id : index->GetRprimIds()) {
+    if (terminal->GetPrim(id).primType == HdPrimTypeTokens->volume) {
+      entries.emplace_back(id, volumeLocators);
+    }
+  }
+  resync->DirtyPrims(entries);
+  return dirtied;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
