@@ -579,12 +579,6 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   if (label & LABEL_TRANSPARENT) {
     /* Only need to modify start distance for transparent. */
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = intersection_t_offset(sd->ray_length);
-#ifdef __DEEP_OUTPUT__
-    /* The camera path goes on through: its deep sample here doesn't end it. */
-    if (INTEGRATOR_STATE(state, path, bounce) == 0) {
-      film_deep_pass_through(kg, INTEGRATOR_STATE(state, path, deep_slot));
-    }
-#endif
   }
   else {
     /* Setup ray with changed origin and direction. */
@@ -605,6 +599,23 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   /* Update throughput. */
   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
+#ifdef __DEEP_OUTPUT__
+  if ((label & LABEL_TRANSPARENT) && kernel_data.film.use_deep_output &&
+      INTEGRATOR_STATE(state, path, bounce) == 0)
+  {
+    /* The path carries on with its throughput's share and the sample here keeps the rest
+     * (film_deep_stop). The sample weights were set so that share is the whole weight, but an
+     * evaluation of the other closures in the transparent direction can raise it. */
+    const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+    const float continued = INTEGRATOR_STATE(state, path, deep_transmitted) *
+                            safe_divide(average(throughput * bsdf_weight), average(throughput));
+    film_deep_pass_through(kg,
+                           INTEGRATOR_STATE(state, path, deep_slot),
+                           INTEGRATOR_STATE(state, path, deep_weight) -
+                               film_deep_stop(state, continued));
+    film_deep_continue(state, continued);
+  }
+#endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
@@ -844,22 +855,31 @@ ccl_device int integrate_surface(KernelGlobals kg,
       surface_shader_prepare_closures(kg, state, &sd, path_visibility);
 
 #ifdef __DEEP_OUTPUT__
-      /* Write deep sample at primary camera ray intersection (bounce 0).
-       * Use shader alpha for transparent surfaces; RGB is applied via Deep Recolor. */
+      /* Write deep sample at primary camera ray intersection (bounce 0). A surface that writes
+       * none must not take back the stop of the sample in front when the path passes through. */
       if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
+        INTEGRATOR_STATE_WRITE(state, path, deep_slot) = DEEP_SLOT_NONE;
         const float depth = camera_z_depth(kg, sd.P);
         if (depth > 0.0f) {
           const float alpha = average(surface_shader_alpha(&sd));
           if (alpha > 0.0f) {
             const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-            ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                            kernel_data.film.deep_samples_ptr;
+            ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
             ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
                                                           kernel_data.film.deep_sample_counts_ptr;
             if (deep_samples && deep_sample_counts) {
               INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_transparent(
-                  kg, pixel_index, deep_samples, deep_sample_counts, alpha, depth, depth);
+                  kg,
+                  pixel_index,
+                  deep_samples,
+                  deep_sample_counts,
+                  sd.object,
+                  depth,
+                  depth,
+                  INTEGRATOR_STATE(state, path, deep_weight));
             }
+            surface_shader_deep_pick_transparent_by_transparency(
+                &sd, INTEGRATOR_STATE(state, path, throughput));
           }
         }
       }

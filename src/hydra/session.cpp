@@ -11,10 +11,14 @@
 // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
 // overload taking a 'Node *', rather than the one taking a 'bool'
 #include "scene/background.h"
+#include "scene/film.h"
+#include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 #include "session/session.h"
+
+#include "hydra/natron/HydraDeepBuffer.h"
 
 #include <pxr/imaging/hd/renderBuffer.h>
 
@@ -276,7 +280,22 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
 
   std::vector<ustring> primvarAovs;
   bool uvPass = false;
+  bool deep = false;
+  bool deepOpacityOnly = false;
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+    if (aovBinding.aovName == HdCyclesDeepAovToken()) {
+      deep = true;
+      const auto content = aovBinding.aovSettings.find(TfToken(kHydraDeepAovSettingContent));
+      if (content != aovBinding.aovSettings.end()) {
+        const VtValue &value = content->second;
+        deepOpacityOnly = (value.IsHolding<std::string>() &&
+                           value.UncheckedGet<std::string>() == kHydraDeepAovContentOpacity) ||
+                          (value.IsHolding<TfToken>() &&
+                           value.UncheckedGet<TfToken>().GetString() ==
+                               kHydraDeepAovContentOpacity);
+      }
+      continue;
+    }
     const HdCyclesAovPass aovPass = HdCyclesPassForAov(aovBinding.aovName);
     if (aovPass.type == PASS_NONE) {
       TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
@@ -305,6 +324,10 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     pass->set_lightgroup(aovPass.lightgroup);
   }
 
+  scene->film->set_use_deep_output(deep);
+  scene->film->set_deep_opacity_only(deep && deepOpacityOnly);
+  SetOpacityOnly(deep && deepOpacityOnly);
+
   const bool changed = primvarAovs != _primvarAovs || uvPass != _uvPass;
   _primvarAovs = std::move(primvarAovs);
   _uvPass = uvPass;
@@ -315,6 +338,71 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
   }
 
   return changed;
+}
+
+void HdCyclesSession::SetOpacityOnly(const bool opacityOnly)
+{
+  Scene *const scene = session->scene.get();
+  Integrator *const integrator = scene->integrator;
+  if (!opacityOnly) {
+    ReleaseOpacityOnly();
+    return;
+  }
+  if (!_opacityOnlyUserValues) {
+    OpacityOnlyUserValues values;
+    values.maxBounce = integrator->get_max_bounce();
+    values.useDirectLight = integrator->get_use_direct_light();
+    values.useDenoise = integrator->get_use_denoise();
+    values.useAdaptiveSampling = integrator->get_use_adaptive_sampling();
+    _opacityOnlyUserValues = values;
+  }
+  /* Transparent bounces go on (transparent_max_bounce); no light is gathered, and alpha is not
+   * left to the noise of an adaptive sample count or a denoiser. */
+  integrator->set_max_bounce(0);
+  integrator->set_use_direct_light(false);
+  integrator->set_use_denoise(false);
+  integrator->set_use_adaptive_sampling(false);
+  if (integrator->is_modified()) {
+    integrator->tag_update(scene, Integrator::UPDATE_NONE);
+  }
+}
+
+bool HdCyclesSession::ReleaseOpacityOnly()
+{
+  if (!_opacityOnlyUserValues) {
+    return false;
+  }
+  Scene *const scene = session->scene.get();
+  Integrator *const integrator = scene->integrator;
+  integrator->set_max_bounce(_opacityOnlyUserValues->maxBounce);
+  integrator->set_use_direct_light(_opacityOnlyUserValues->useDirectLight);
+  integrator->set_use_denoise(_opacityOnlyUserValues->useDenoise);
+  integrator->set_use_adaptive_sampling(_opacityOnlyUserValues->useAdaptiveSampling);
+  _opacityOnlyUserValues.reset();
+  if (integrator->is_modified()) {
+    integrator->tag_update(scene, Integrator::UPDATE_NONE);
+  }
+  return true;
+}
+
+VtValue HdCyclesSession::GetOpacityOnlyUserValue(const std::string &socketName) const
+{
+  if (!_opacityOnlyUserValues) {
+    return VtValue();
+  }
+  if (socketName == "max_bounce") {
+    return VtValue(_opacityOnlyUserValues->maxBounce);
+  }
+  if (socketName == "use_direct_light") {
+    return VtValue(_opacityOnlyUserValues->useDirectLight);
+  }
+  if (socketName == "use_denoise") {
+    return VtValue(_opacityOnlyUserValues->useDenoise);
+  }
+  if (socketName == "use_adaptive_sampling") {
+    return VtValue(_opacityOnlyUserValues->useAdaptiveSampling);
+  }
+  return VtValue();
 }
 
 bool HdCyclesSession::AovsNeedPrimvar(const ustring name, const AttributeStandard std) const

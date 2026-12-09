@@ -12,14 +12,12 @@
 #include "util/path.h"
 #include "util/string.h"
 
+#include <algorithm>
 #include <limits>
 
 CCL_NAMESPACE_BEGIN
 
 namespace {
-constexpr float deep_alpha_epsilon = 1e-6f;
-constexpr float deep_alpha_linear_fallback = 1e-3f;
-constexpr float deep_alpha_log_min_transparency = 1e-5f;
 /* Avoid precision loss near full opacity. */
 constexpr size_t deep_memory_headroom_bytes = 32 * 1024 * 1024ULL;
 }  // namespace
@@ -32,16 +30,17 @@ DeepOutputDriver::~DeepOutputDriver()
 {
 }
 
-void DeepOutputDriver::reset(int width, int height, int max_samples_per_pixel)
+void DeepOutputDriver::reset(int width, int height, int max_samples_per_pixel, int stride)
 {
   width_ = width;
   height_ = height;
   max_samples_per_pixel_ = max_samples_per_pixel;
+  stride_ = stride;
   processed_cache_.reset();
   deep_buffers_processed_ = false;
-  beauty_buffer_.clear();
-  use_beauty_buffer_ = false;
   device_buffers_.clear();
+  failure_.clear();
+  allocated_bytes_ = 0;
 }
 
 void DeepOutputDriver::clear_device_buffers()
@@ -107,14 +106,16 @@ bool DeepOutputDriver::compute_deep_bytes(int width,
     return false;
   }
   const size_t total_samples = num_pixels * samples;
-  if (num_pixels > max_size / sizeof(uint32_t)) {
+  /* A pixel counts the slots it claimed and the camera paths through it. */
+  if (num_pixels > max_size / (2 * sizeof(uint32_t))) {
     return false;
   }
-  const size_t count_bytes = num_pixels * sizeof(uint32_t);
-  if (total_samples > max_size / sizeof(DeepSampleData)) {
+  const size_t count_bytes = num_pixels * 2 * sizeof(uint32_t);
+  const size_t slot_bytes = static_cast<size_t>(stride_) * sizeof(float);
+  if (total_samples > max_size / slot_bytes) {
     return false;
   }
-  const size_t data_bytes = total_samples * sizeof(DeepSampleData);
+  const size_t data_bytes = total_samples * slot_bytes;
   if (count_bytes > max_size - data_bytes) {
     return false;
   }
@@ -135,7 +136,6 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
 
     size_t bytes = 0;
     if (!compute_deep_bytes(slice.width, slice.height, max_samples, bytes)) {
-      slice.device->set_error("Deep EXR buffer size overflow (dimensions too large)");
       return false;
     }
 
@@ -143,7 +143,6 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
     for (DeviceEstimate &estimate : estimates) {
       if (estimate.device == slice.device) {
         if (estimate.bytes > std::numeric_limits<size_t>::max() - bytes) {
-          slice.device->set_error("Deep EXR buffer size overflow (device allocation)");
           return false;
         }
         estimate.bytes += bytes;
@@ -162,7 +161,8 @@ bool DeepOutputDriver::build_device_estimates(const vector<SliceParams> &slices,
   return true;
 }
 
-bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimates) const
+bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimates,
+                                           std::string &failure) const
 {
   for (const DeviceEstimate &estimate : estimates) {
     size_t total = 0;
@@ -179,11 +179,10 @@ bool DeepOutputDriver::check_device_memory(const vector<DeviceEstimate> &estimat
     if (insufficient) {
       const string required_str = string_human_readable_size(required);
       const string free_str = string_human_readable_size(free);
-      estimate.device->set_error(string_printf(
-          "Deep EXR buffers require %s but only %s free on device %s",
-          required_str.c_str(),
-          free_str.c_str(),
-          estimate.device->info.description.c_str()));
+      failure = string_printf("the deep buffers need %s but only %s is free on %s",
+                              required_str.c_str(),
+                              free_str.c_str(),
+                              estimate.device->info.description.c_str());
       return false;
     }
   }
@@ -220,14 +219,16 @@ vector<DeepOutputDriver::DeepBufferSnapshot> DeepOutputDriver::snapshot_device_b
     snapshot.window_width = existing.window_width;
     snapshot.window_height = existing.window_height;
     snapshot.max_samples = existing.buffers->get_max_samples_per_pixel();
+    snapshot.stride = existing.buffers->get_stride();
 
     const size_t num_pixels = static_cast<size_t>(max(existing.width, 0)) *
                               max(existing.height, 0);
-    const size_t total_samples = num_pixels * static_cast<size_t>(snapshot.max_samples);
+    const size_t total_floats = num_pixels * static_cast<size_t>(snapshot.max_samples) *
+                                static_cast<size_t>(snapshot.stride);
     snapshot.sample_counts.assign(existing.buffers->get_sample_counts().data(),
-                                  existing.buffers->get_sample_counts().data() + num_pixels);
-    snapshot.sample_data.assign(existing.buffers->get_sample_data().data(),
-                                existing.buffers->get_sample_data().data() + total_samples);
+                                  existing.buffers->get_sample_counts().data() + num_pixels * 2);
+    snapshot.sample_data.assign(existing.buffers->get_slot_data().data(),
+                                existing.buffers->get_slot_data().data() + total_floats);
 
     snapshots.push_back(std::move(snapshot));
   }
@@ -235,10 +236,13 @@ vector<DeepOutputDriver::DeepBufferSnapshot> DeepOutputDriver::snapshot_device_b
   return snapshots;
 }
 
-void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices, int max_samples)
+void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices,
+                                           const int max_samples,
+                                           const bool allocate)
 {
   device_buffers_.clear();
   device_buffers_.reserve(slices.size());
+  allocated_bytes_ = 0;
 
   for (const SliceParams &slice : slices) {
     DeepBufferSlice entry;
@@ -252,9 +256,23 @@ void DeepOutputDriver::init_device_buffers(const vector<SliceParams> &slices, in
     entry.window_width = slice.window_width;
     entry.window_height = slice.window_height;
 
-    if (slice.device && slice.width > 0 && slice.height > 0) {
+    if (allocate && slice.device && slice.width > 0 && slice.height > 0) {
       entry.buffers = make_unique<DeepRenderBuffers>(slice.device);
-      entry.buffers->reset(slice.width, slice.height, max_samples);
+      if (!entry.buffers->reset(slice.width, slice.height, max_samples, stride_)) {
+        failure_ = string_printf(
+            "the deep buffers of %dx%d pixels with %d working samples do not fit "
+            "in the memory of %s",
+            slice.width,
+            slice.height,
+            max_samples,
+            slice.device->info.description.c_str());
+        init_device_buffers(slices, max_samples, false);
+        return;
+      }
+      size_t bytes = 0;
+      if (compute_deep_bytes(slice.width, slice.height, max_samples, bytes)) {
+        allocated_bytes_ += bytes;
+      }
     }
 
     device_buffers_.push_back(std::move(entry));
@@ -303,22 +321,23 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
     const int dst_width = slice.width;
     const int dst_height = slice.height;
     const int dst_max_samples = slice.buffers->get_max_samples_per_pixel();
+    const int stride = slice.buffers->get_stride();
     uint32_t *dst_counts = slice.buffers->get_sample_counts_data();
-    DeepSampleData *dst_samples = slice.buffers->get_sample_data_data();
+    float *dst_samples = slice.buffers->get_slot_data_data();
     if (!dst_counts || !dst_samples) {
       LOG_ERROR << "Deep EXR buffer preservation failed: host memory unavailable";
       continue;
     }
 
     const size_t dst_pixels = static_cast<size_t>(dst_width) * dst_height;
-    std::fill(dst_counts, dst_counts + dst_pixels, 0);
+    std::fill(dst_counts, dst_counts + dst_pixels * 2, 0);
 
     for (int y = 0; y < dst_height; ++y) {
       const int global_y = slice.full_y + y;
       for (int x = 0; x < dst_width; ++x) {
         const int global_x = slice.full_x + x;
         const DeepBufferSnapshot *snapshot = find_snapshot(global_x, global_y);
-        if (!snapshot) {
+        if (!snapshot || snapshot->stride != stride) {
           continue;
         }
 
@@ -329,6 +348,9 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
         }
 
         const size_t src_idx = static_cast<size_t>(src_y) * snapshot->width + src_x;
+        const size_t src_pixels = static_cast<size_t>(snapshot->width) * snapshot->height;
+        const size_t dst_idx = static_cast<size_t>(y) * dst_width + x;
+        dst_counts[dst_pixels + dst_idx] = snapshot->sample_counts[src_pixels + src_idx];
         uint32_t count = snapshot->sample_counts[src_idx];
         if (count == 0) {
           continue;
@@ -343,14 +365,13 @@ void DeepOutputDriver::restore_snapshots(const vector<DeepBufferSnapshot> &snaps
           count = static_cast<uint32_t>(dst_max_samples);
         }
 
-        const size_t dst_idx = static_cast<size_t>(y) * dst_width + x;
         dst_counts[dst_idx] = count;
 
-        const size_t src_offset = src_idx * static_cast<size_t>(snapshot->max_samples);
-        const size_t dst_offset = dst_idx * static_cast<size_t>(dst_max_samples);
+        const size_t src_offset = src_idx * static_cast<size_t>(snapshot->max_samples) * stride;
+        const size_t dst_offset = dst_idx * static_cast<size_t>(dst_max_samples) * stride;
         memcpy(dst_samples + dst_offset,
                snapshot->sample_data.data() + src_offset,
-               sizeof(DeepSampleData) * count);
+               sizeof(float) * stride * count);
       }
     }
 
@@ -368,21 +389,38 @@ void DeepOutputDriver::sync_device_buffers(const vector<SliceParams> &slices)
     return;
   }
 
+  processed_cache_.reset();
+  deep_buffers_processed_ = false;
+
+  /* A failure holds until the next reset: buffers that appear partway through a render would
+   * miss its first samples. The slices stay, without buffers, so the kernel is told there are
+   * none. */
   const int max_samples = max(max_samples_per_pixel_, 1);
-  vector<DeviceEstimate> estimates;
-  if (!build_device_estimates(slices, max_samples, estimates)) {
+  if (!failure_.empty()) {
+    init_device_buffers(slices, max_samples, false);
     return;
   }
-  if (!check_device_memory(estimates)) {
+  vector<DeviceEstimate> estimates;
+  if (!build_device_estimates(slices, max_samples, estimates)) {
+    failure_ = string_printf(
+        "the deep buffers of a %dx%d image with %d working samples are too "
+        "large to address",
+        width_,
+        height_,
+        max_samples);
+    init_device_buffers(slices, max_samples, false);
+    return;
+  }
+  if (!check_device_memory(estimates, failure_)) {
+    init_device_buffers(slices, max_samples, false);
     return;
   }
 
   vector<DeepBufferSnapshot> snapshots = snapshot_device_buffers();
-  init_device_buffers(slices, max_samples);
-  restore_snapshots(snapshots);
-
-  processed_cache_.reset();
-  deep_buffers_processed_ = false;
+  init_device_buffers(slices, max_samples, true);
+  if (failure_.empty()) {
+    restore_snapshots(snapshots);
+  }
 }
 
 void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
@@ -392,7 +430,7 @@ void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
   }
 
   for (const DeepBufferSlice &slice : device_buffers_) {
-    if (!slice.device || !slice.buffers) {
+    if (!slice.device) {
       continue;
     }
 
@@ -400,8 +438,10 @@ void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
     data.film.deep_width = slice.width;
     data.film.deep_height = slice.height;
     data.film.deep_max_samples = max_samples_per_pixel_;
-    data.film.deep_samples_ptr = slice.buffers->get_sample_data_device_ptr();
-    data.film.deep_sample_counts_ptr = slice.buffers->get_sample_counts_device_ptr();
+    data.film.deep_samples_ptr = slice.buffers ? slice.buffers->get_sample_data_device_ptr() : 0;
+    data.film.deep_sample_counts_ptr = slice.buffers ?
+                                           slice.buffers->get_sample_counts_device_ptr() :
+                                           0;
 
     slice.device->const_copy_to("data", &data, sizeof(data));
   }
@@ -441,22 +481,6 @@ std::vector<std::vector<blender::DeepSample>> *DeepOutputDriver::get_processed_d
   return processed_cache_.release();
 }
 
-void DeepOutputDriver::set_beauty_buffer(const float *rgba_buffer, int width, int height)
-{
-  if (!rgba_buffer || width != width_ || height != height_) {
-    use_beauty_buffer_ = false;
-    beauty_buffer_.clear();
-    processed_cache_.reset();
-    return;
-  }
-
-  const size_t size = static_cast<size_t>(width) * height * 4;
-  beauty_buffer_.resize(size);
-  memcpy(beauty_buffer_.data(), rgba_buffer, size * sizeof(float));
-  use_beauty_buffer_ = true;
-  processed_cache_.reset();
-}
-
 bool DeepOutputDriver::is_enabled() const
 {
   return enabled_;
@@ -474,6 +498,9 @@ void DeepOutputDriver::set_enabled(bool enabled)
 
 void DeepOutputDriver::set_merge_threshold(float threshold)
 {
+  if (threshold == merge_threshold_) {
+    return;
+  }
   merge_threshold_ = threshold;
   processed_cache_.reset();
   deep_buffers_processed_ = false;
@@ -518,17 +545,8 @@ bool DeepOutputDriver::process_device_buffers()
       return false;
     }
 
-    /* Compute sample offsets for host-side access. */
-    slice.buffers->compute_sample_offsets();
-
-    /* Sort samples by depth (front to back). */
-    slice.buffers->sort_samples_by_depth();
-
-    /* Merge nearby samples based on threshold. */
-    if (merge_threshold_ > 0.0f) {
-      slice.buffers->set_merge_thresholds(merge_threshold_, alpha_merge_threshold_);
-      slice.buffers->merge_nearby_samples();
-    }
+    /* Each pixel is sorted and merged as it is read (merge_slice_into_cache). */
+    slice.buffers->set_depth_merge_threshold(merge_threshold_);
   }
 
   deep_buffers_processed_ = true;
@@ -549,9 +567,7 @@ void DeepOutputDriver::merge_slice_into_cache(const DeepBufferSlice &slice,
     return;
   }
 
-  const uint32_t *sample_counts = slice.buffers->get_sample_counts_host();
-  const uint32_t *sample_offsets = slice.buffers->get_sample_offsets_host();
-  const DeepSampleData *sample_data = slice.buffers->get_sample_data_host();
+  vector<DeepSampleData> samples;
 
   const int buffer_width = slice.width;
   const int buffer_height = slice.height;
@@ -584,195 +600,58 @@ void DeepOutputDriver::merge_slice_into_cache(const DeepBufferSlice &slice,
         pixel_written[global_idx] = 1;
       }
 
-      const int count = static_cast<int>(sample_counts[local_idx]);
-      const int offset = static_cast<int>(sample_offsets[local_idx]);
-
-      populate_pixel_samples(global_idx, count, sample_data, offset);
+      slice.buffers->get_pixel_samples(local_idx, samples);
+      slice.buffers->sort_and_merge(samples);
+      populate_pixel_samples(global_idx, samples, slice.buffers->get_pixel_path_count(local_idx));
     }
-  }
-}
-
-void DeepOutputDriver::get_beauty_pixel(size_t global_idx,
-                                        float &beauty_r,
-                                        float &beauty_g,
-                                        float &beauty_b,
-                                        float &beauty_a) const
-{
-  beauty_r = 0.0f;
-  beauty_g = 0.0f;
-  beauty_b = 0.0f;
-  beauty_a = -1.0f;
-
-  if (use_beauty_buffer_ && global_idx * 4 + 3 < beauty_buffer_.size()) {
-    const size_t beauty_offset = global_idx * 4;
-    beauty_r = beauty_buffer_[beauty_offset + 0];
-    beauty_g = beauty_buffer_[beauty_offset + 1];
-    beauty_b = beauty_buffer_[beauty_offset + 2];
-    beauty_a = beauty_buffer_[beauty_offset + 3];
-  }
-}
-
-void DeepOutputDriver::compute_scaled_alphas(const DeepSampleData *sample_data,
-                                             int offset,
-                                             int count,
-                                             float beauty_a,
-                                             vector<float> &scaled_alphas,
-                                             float &beauty_r,
-                                             float &beauty_g,
-                                             float &beauty_b)
-{
-  const float target_alpha = clamp(beauty_a, 0.0f, 1.0f);
-  float deep_alpha = 0.0f;
-
-  scaled_alphas.resize(count);
-  for (int s = 0; s < count; s++) {
-    float a = sample_data[offset + s].a;
-    a = clamp(a, 0.0f, 1.0f);
-    scaled_alphas[s] = a;
-    deep_alpha = deep_alpha + a * (1.0f - deep_alpha);
-  }
-
-  if (fabsf(deep_alpha - target_alpha) > deep_alpha_epsilon) {
-    const float target_transparency = 1.0f - target_alpha;
-    const float deep_transparency = 1.0f - deep_alpha;
-    if (target_alpha <= 0.0f) {
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), 0.0f);
-    }
-    else if (target_alpha >= 1.0f) {
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), 1.0f);
-    }
-    else if (deep_alpha < deep_alpha_linear_fallback ||
-             target_alpha < deep_alpha_linear_fallback)
-    {
-      if (deep_alpha > deep_alpha_epsilon) {
-        const float scale = target_alpha / deep_alpha;
-        for (float &a : scaled_alphas) {
-          a = clamp(a * scale, 0.0f, 1.0f);
-        }
-      }
-      else {
-        const float alpha_per = 1.0f - powf(target_transparency, 1.0f / float(count));
-        std::fill(scaled_alphas.begin(), scaled_alphas.end(), clamp(alpha_per, 0.0f, 1.0f));
-      }
-    }
-    else if (deep_transparency > deep_alpha_log_min_transparency &&
-             deep_transparency < 1.0f &&
-             target_transparency > 0.0f)
-    {
-      const float k = logf(target_transparency) / logf(deep_transparency);
-      for (float &a : scaled_alphas) {
-        const float t = 1.0f - a;
-        const float t_scaled = powf(t, k);
-        a = clamp(1.0f - t_scaled, 0.0f, 1.0f);
-      }
-    }
-    else {
-      const float alpha_per = 1.0f - powf(target_transparency, 1.0f / float(count));
-      std::fill(scaled_alphas.begin(), scaled_alphas.end(), clamp(alpha_per, 0.0f, 1.0f));
-    }
-  }
-
-  if (beauty_a > deep_alpha_epsilon) {
-    const float inv_alpha = 1.0f / beauty_a;
-    beauty_r *= inv_alpha;
-    beauty_g *= inv_alpha;
-    beauty_b *= inv_alpha;
-  }
-  else {
-    beauty_r = 0.0f;
-    beauty_g = 0.0f;
-    beauty_b = 0.0f;
   }
 }
 
 void DeepOutputDriver::populate_pixel_samples(size_t global_idx,
-                                              int count,
-                                              const DeepSampleData *sample_data,
-                                              int offset)
+                                              const vector<DeepSampleData> &samples,
+                                              const uint32_t path_count)
 {
-  (*processed_cache_)[global_idx].resize(count);
-
-  float beauty_r = 0.0f;
-  float beauty_g = 0.0f;
-  float beauty_b = 0.0f;
-  float beauty_a = -1.0f;
-  get_beauty_pixel(global_idx, beauty_r, beauty_g, beauty_b, beauty_a);
-
-  /* Samples carrying their own light (count > 0, kernel/film/deep_write.h). Sorted front to back,
-   * group i holds stop_i paths that ended there and the light L_i they gathered. With N paths
-   * through the pixel (sum of stops over the coverage, the beauty alpha), reach_i = N minus the
-   * stops in front, and
-   *   alpha_i = stop_i / reach_i,   colour_i = L_i / reach_i   (premultiplied, unoccluded)
-   * so flattening gives back the beauty: group i shows L_i / N. */
-  bool credited = count > 0;
-  double stops = 0.0, light = 0.0, paths = 0.0;
-  for (int s = 0; s < count && credited; s++) {
-    const DeepSampleData &src = sample_data[offset + s];
-    credited = src.count > 0.0f;
-    stops += src.stop;
-    light += fabsf(src.r) + fabsf(src.g) + fabsf(src.b);
-    paths += src.count;
-  }
-  if (credited) {
-    double N = stops;
-    if (use_beauty_buffer_ && beauty_a > deep_alpha_epsilon && beauty_a < 1.0f) {
-      N = stops / beauty_a;
-    }
-    if (N <= 0.0) {
-      N = paths;   // only pass-through samples (light without coverage)
-    }
-    double reached = 0.0;
-    for (int s = 0; s < count; s++) {
-      const DeepSampleData &src = sample_data[offset + s];
-      blender::DeepSample &dst = (*processed_cache_)[global_idx][s];
-      double reach = N - reached;
-      if (reach < 1e-6 * N) {
-        reach = std::max((double)src.stop, 1e-6 * N);
-      }
-      dst.a = (float)std::max(0.0, std::min(1.0, src.stop / reach));
-      dst.r = (float)(src.r / reach);
-      dst.g = (float)(src.g / reach);
-      dst.b = (float)(src.b / reach);
-      dst.z = src.z;
-      dst.z_back = src.z_back;
-      reached += src.stop;
-    }
-    (void)light;
+  const int count = int(samples.size());
+  std::vector<blender::DeepSample> &out = (*processed_cache_)[global_idx];
+  out.resize(count);
+  if (count <= 0) {
     return;
   }
 
-  vector<float> scaled_alphas;
-  if (use_beauty_buffer_ && beauty_a >= 0.0f && count > 0) {
-    compute_scaled_alphas(
-        sample_data, offset, count, beauty_a, scaled_alphas, beauty_r, beauty_g, beauty_b);
-  }
-
-  /* Deep Recolor: Premultiply beauty RGB by per-sample alpha.
-   *
-   * This matches deep compositing expectations where RGB is associated with alpha. */
+  /* Sorted front to back, sample i holds the light L_i of the stop_i paths that ended there (its
+   * own sum and weight, kernel/film/deep_write.h). Its colour is L_i / stop_i, unpremultiplied,
+   * whatever lies in front of it. Of the N paths through the pixel, reach_i = N minus the stops in
+   * front got to it, so
+   *   alpha_i = stop_i / reach_i,   premultiplied colour_i = L_i / reach_i
+   * and flattening gives sum(L_i) / N, the colour pass. N is the camera paths the kernel counted
+   * through the pixel, as paths that hit nothing leave no sample. */
+  double stops = 0.0, paths = 0.0;
   for (int s = 0; s < count; s++) {
-    const DeepSampleData &src = sample_data[offset + s];
-    blender::DeepSample &dst = (*processed_cache_)[global_idx][s];
-
-    /* Use raw or scaled alpha. */
-    const float sample_alpha = scaled_alphas.empty() ? src.a : scaled_alphas[s];
-
-    if (use_beauty_buffer_) {
-      dst.r = beauty_r * sample_alpha;
-      dst.g = beauty_g * sample_alpha;
-      dst.b = beauty_b * sample_alpha;
-      dst.a = sample_alpha;
+    stops += samples[s].stop;
+    paths += samples[s].count;
+  }
+  /* The stops can sum a little past the paths: a path's weight through a volume is an estimate. */
+  double N = std::max((double)path_count, stops);
+  if (N <= 0.0) {
+    /* Only samples paths went through, which carry light without coverage. */
+    N = std::max(paths, 1.0);
+  }
+  double reached = 0.0;
+  for (int s = 0; s < count; s++) {
+    const DeepSampleData &src = samples[s];
+    blender::DeepSample &dst = out[s];
+    double reach = N - reached;
+    if (reach < 1e-6 * N) {
+      reach = std::max((double)src.stop, 1e-6 * N);
     }
-    else {
-      /* No beauty data available - fall back to kernel values. */
-      dst.r = src.r;
-      dst.g = src.g;
-      dst.b = src.b;
-      dst.a = sample_alpha;
-    }
-
+    dst.a = (float)std::max(0.0, std::min(1.0, src.stop / reach));
+    dst.r = (float)(src.r / reach);
+    dst.g = (float)(src.g / reach);
+    dst.b = (float)(src.b / reach);
     dst.z = src.z;
     dst.z_back = src.z_back;
+    dst.object = src.object;
+    reached += src.stop;
   }
 }
 

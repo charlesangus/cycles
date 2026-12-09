@@ -23,6 +23,7 @@
 #include "scene/background.h"
 #include "scene/film.h"
 #include "scene/scene.h"
+#include "session/deep_output_driver.h"
 #include "session/session.h"
 
 #include <pxr/base/gf/vec2f.h>
@@ -150,10 +151,11 @@ bool IsSettingSocket(const std::string_view nodeName, const SocketType &socket)
     default:
       break;
   }
-  // Deep output writes through buffers only a deep output driver provides, which the delegate
-  // does not install
+  // Deep output is switched on by binding the cycles:deep AOV, the only way its samples reach the
+  // caller, and its opacity-only layout by that AOV's deepContent setting (HdCyclesSession);
+  // deep_max_samples, deep_merge_threshold, deep_volume_compression and deep_peel stay settings
   if (nodeName == "film" &&
-      (socket.name == "use_deep_output" || socket.name.string().rfind("deep_", 0) == 0))
+      (socket.name == "use_deep_output" || socket.name == "deep_opacity_only"))
   {
     return false;
   }
@@ -443,6 +445,9 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
   std::string status;
   std::string substatus;
   progress.get_status(status, substatus);
+
+  const DeepOutputDriver *const deep = _renderParam->session->get_deep_output_driver();
+  const uint64_t deepBytes = deep ? deep->get_allocated_bytes() : 0;
   if (!substatus.empty()) {
     status += " | " + substatus;
   }
@@ -478,6 +483,7 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"fieldLoadRetryPending", VtValue(_renderParam->FieldRetryPending())},
           {"fieldsAbsent", VtValue(VtStringArray(absent.begin(), absent.end()))},
           {"aovNames", VtValue(HdCyclesAovNames())},
+          {"deepBytes", VtValue(deepBytes)},
           {"natron:materialRejections", VtValue(_renderParam->GetMaterialRejections())}};
 }
 
@@ -500,6 +506,9 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   }
   if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
+  }
+  if (name == HdCyclesDeepAovToken()) {
+    return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
   }
 
   switch (HdCyclesPassForAov(name).channels) {
@@ -679,6 +688,9 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     Node *node = nullptr;
     if (const SocketType *socket = FindSettingSocket(scene, key.GetString(), &node)) {
       const SceneLock lock(_renderParam.get());
+      // A setting made while Opacity Only overrides the integrator is the user's value, which
+      // comes back after it
+      const bool opacityOnly = node == scene->integrator && _renderParam->ReleaseOpacityOnly();
       if (node == scene->background && socket->name == "transparent") {
         // An empty value goes back to the default the lights pick
         if (value.IsEmpty()) {
@@ -711,6 +723,9 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
       }
       else {
         SetNodeValue(node, *socket, value);
+      }
+      if (opacityOnly) {
+        _renderParam->SetOpacityOnly(true);
       }
       if (node == scene->integrator) {
         scene->integrator->tag_update(scene, Integrator::UPDATE_NONE);
@@ -764,6 +779,13 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
 
   Node *node = nullptr;
   if (const SocketType *socket = FindSettingSocket(scene, key.GetString(), &node)) {
+    if (node == scene->integrator) {
+      // The value set, not the one Opacity Only holds the integrator at
+      VtValue userValue = _renderParam->GetOpacityOnlyUserValue(socket->name.string());
+      if (!userValue.IsEmpty()) {
+        return userValue;
+      }
+    }
     return GetNodeValue(node, *socket);
   }
 

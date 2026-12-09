@@ -7,6 +7,8 @@
 #include "hydra/session.h"
 #include "util/half.h"
 
+#include "hydra/natron/HydraDeepBuffer.h"
+
 #include <pxr/base/gf/vec3i.h>
 #include <pxr/base/gf/vec4f.h>
 
@@ -108,8 +110,11 @@ void *HdCyclesRenderBuffer::Map()
   thread_scoped_lock lock(_mutex);
   _unmapped.wait(lock, [this] { return !_IsMappedByOtherThread(); });
 
-  // Mapping is not implemented when a resource is set
-  if (!_resource.IsEmpty() || _data.empty()) {
+  // Mapping is not implemented when a resource is set, but for the deep AOV's: its pixels are the
+  // flattened samples
+  const bool deepResource = _resource.IsHolding<Natron::HydraDeepBuffer>() ||
+                            _resource.IsHolding<std::string>();
+  if ((!_resource.IsEmpty() && !deepResource) || _data.empty()) {
     return nullptr;
   }
 

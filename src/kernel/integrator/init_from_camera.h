@@ -87,6 +87,9 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
 
     /* Count the sample and get an effective sample for this pixel. */
     sample = film_write_sample(kg, state, render_buffer, scheduled_sample, tile->sample_offset);
+#ifdef __DEEP_OUTPUT__
+    film_deep_count_path(kg, INTEGRATOR_STATE(state, path, render_pixel_index));
+#endif
   }
 
   /* Initialize random number seed for path. */

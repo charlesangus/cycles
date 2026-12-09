@@ -46,6 +46,8 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, sample) = sample;
   INTEGRATOR_STATE_WRITE(state, path, bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, deep_slot) = 0xFFFFFFFFu;
+  INTEGRATOR_STATE_WRITE(state, path, deep_weight) = 1.0f;
+  INTEGRATOR_STATE_WRITE(state, path, deep_transmitted) = 1.0f;
   INTEGRATOR_STATE_WRITE(state, path, deep_peeled) = 0;
   INTEGRATOR_STATE_WRITE(state, path, deep_peel_object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = 0;
@@ -287,6 +289,14 @@ ccl_device_inline float path_state_continuation_probability(KernelGlobals kg,
     if (transparent_bounce <= kernel_data.integrator.transparent_min_bounce) {
       return 1.0f;
     }
+#ifdef __DEEP_OUTPUT__
+    /* A camera path ended here, before the surface it hit is shaded, would take its deep stop
+     * with it (it gave back its stops at the surfaces it passed through), and the deep samples
+     * would no longer flatten to the colour. */
+    if (kernel_data.film.use_deep_output && INTEGRATOR_STATE(state, path, bounce) == 0) {
+      return 1.0f;
+    }
+#endif
   }
   else {
     const int bounce = INTEGRATOR_STATE(state, path, bounce);

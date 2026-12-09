@@ -53,6 +53,16 @@ struct VolumeIntegrateResult {
   Spectrum indirect_throughput;
   float indirect_t;
   ShaderVolumePhases indirect_phases;
+
+#  ifdef __DEEP_OUTPUT__
+  /* The deep samples the camera ray's segment was written as (volume_write_deep_pieces): those
+   * where the direct and indirect scatter happen, and the back one, which a path going on through
+   * the volume keeps. */
+  bool deep_written;
+  uint32_t deep_direct_slot;
+  uint32_t deep_indirect_slot;
+  uint32_t deep_back_slot;
+#  endif
 };
 
 /* We use both volume octree and volume stack, sometimes they disagree on whether a point is inside
@@ -821,6 +831,41 @@ ccl_device Spectrum volume_emission_integrate(ccl_private VolumeShaderCoefficien
 
 /* Volume Integration */
 
+#  ifdef __DEEP_OUTPUT__
+/* The most deep samples a volume segment of a camera ray is split into. */
+#    define VOLUME_DEEP_MAX_PIECES 16
+/* The most pieces a stretch of uniform density, or an octree segment, is first cut into. */
+#    define VOLUME_DEEP_MAX_FINE_PIECES 64
+
+/* A volume segment of a camera ray as deep samples, front to back. Piece k spans t_front[k] to
+ * t_back[k], the part of the ray in it that can hold density, and transmittance[k] is the
+ * transmittance of the ray from the segment's front to the back of piece k. Fine pieces are added
+ * in order and join the last piece while the merged sample stays within `tolerance` of the
+ * transmittance at every boundary it takes in; past `most` pieces, the two neighbours whose merge
+ * errs least are merged. */
+struct VolumeDeepPieces {
+  int num;
+  int most;
+  /* Largest error in opacity a merge may leave; 0 keeps every piece. */
+  float tolerance;
+  /* Distance past which volumes end, like the background (volume_deep_far). */
+  float far;
+  /* Spectral transmittance to the back of the last piece. */
+  Spectrum transmittance_to_back;
+  /* The slopes over distance of the last piece's transmittance, linear and of its logarithm, that
+   * keep it within tolerance at the boundaries merged into it. A deep reader splits a volume
+   * sample exponentially; the linear bound keeps the opacity of a sample spread evenly enough
+   * over its depth that its light, shared out by opacity, stays where it was scattered. */
+  float linear_slope_min;
+  float linear_slope_max;
+  float log_slope_min;
+  float log_slope_max;
+  float t_front[VOLUME_DEEP_MAX_PIECES];
+  float t_back[VOLUME_DEEP_MAX_PIECES];
+  float transmittance[VOLUME_DEEP_MAX_PIECES];
+};
+#  endif
+
 struct VolumeIntegrateState {
   /* Random number. */
   float rscatter;
@@ -864,6 +909,11 @@ struct VolumeIntegrateState {
   float dt;
   /* `dt` at equiangular scatter position. Used to compute the pdf. */
   float sample_dt;
+
+#  ifdef __DEEP_OUTPUT__
+  /* The camera ray's segment as deep samples, when the path writes them. */
+  VolumeDeepPieces deep_pieces;
+#  endif
 };
 
 /* Accumulate transmittance for equiangular distance sampling without MIS. Using telescoping to
@@ -1700,6 +1750,445 @@ volume_scatter_probability_homogeneous(KernelGlobals kg,
   return mix(attenuation, guided_scatter_prob, 0.75f);
 }
 
+#  ifdef __DEEP_OUTPUT__
+/* Distance along the camera ray past which volumes end, like the background. */
+ccl_device_inline float volume_deep_far(KernelGlobals kg)
+{
+  return fminf(kernel_data.cam.nearclip + kernel_data.cam.cliplength, 1e5f);
+}
+
+/* No pieces yet. A segment is split into at most half the pixel's deep slots, leaving room for
+ * the pixel's other samples. */
+ccl_device_inline void volume_deep_pieces_init(KernelGlobals kg,
+                                               ccl_private VolumeDeepPieces &pieces)
+{
+  pieces.num = 0;
+  pieces.most = clamp((int)kernel_data.film.deep_max_samples / 2, 1, VOLUME_DEEP_MAX_PIECES);
+  pieces.tolerance = fmaxf(kernel_data.film.deep_volume_tolerance, 0.0f);
+  pieces.far = volume_deep_far(kg);
+  pieces.transmittance_to_back = one_spectrum();
+  pieces.linear_slope_min = -FLT_MAX;
+  pieces.linear_slope_max = FLT_MAX;
+  pieces.log_slope_min = -FLT_MAX;
+  pieces.log_slope_max = FLT_MAX;
+}
+
+ccl_device_inline float volume_deep_piece_front_transmittance(
+    const ccl_private VolumeDeepPieces &pieces, const int k)
+{
+  return (k > 0) ? pieces.transmittance[k - 1] : 1.0f;
+}
+
+/* The opacity of the fine pieces a stretch is cut into before merging: small enough that a piece
+ * of uniform density is within the tolerance of an even spread of its opacity. */
+ccl_device_inline float volume_deep_fine_opacity(const float tolerance)
+{
+  return fminf(0.5f, 2.0f * sqrtf(fmaxf(tolerance, 1.0f / 1024.0f)));
+}
+
+/* The error at a boundary (z, transmittance t) inside a sample running from (z0, t0) to (z1, t1),
+ * split linearly or exponentially. */
+ccl_device_inline float volume_deep_boundary_error(
+    const float z0, const float t0, const float z1, const float t1, const float z, const float t)
+{
+  const float length = z1 - z0;
+  if (!(length > 0.0f)) {
+    return fabsf(t - t1);
+  }
+  const float x = saturatef((z - z0) / length);
+  const float linear = t0 + (t1 - t0) * x;
+  const float exponential = (t0 > 0.0f) ? t0 * powf(fmaxf(t1, 0.0f) / t0, x) : 0.0f;
+  return fmaxf(fabsf(linear - t), fabsf(exponential - t));
+}
+
+/* Narrows the last piece's slopes to those within tolerance at the boundary (z, t) inside it, the
+ * piece starting at (z0, t0) with t0 above the tolerance. */
+ccl_device_inline void volume_deep_pieces_constrain(ccl_private VolumeDeepPieces &pieces,
+                                                    const float z0,
+                                                    const float t0,
+                                                    const float z,
+                                                    const float t)
+{
+  const float d = z - z0;
+  if (!(d > 0.0f)) {
+    return;
+  }
+  const float tolerance = pieces.tolerance;
+  pieces.linear_slope_min = fmaxf(pieces.linear_slope_min, (t - tolerance - t0) / d);
+  pieces.linear_slope_max = fminf(pieces.linear_slope_max, (t + tolerance - t0) / d);
+  pieces.log_slope_max = fminf(pieces.log_slope_max, logf((t + tolerance) / t0) / d);
+  if (t - tolerance > 0.0f) {
+    pieces.log_slope_min = fmaxf(pieces.log_slope_min, logf((t - tolerance) / t0) / d);
+  }
+}
+
+/* Whether the last piece, starting at (z0, t0), may end at (z1, t1). */
+ccl_device_inline bool volume_deep_pieces_admit(const ccl_private VolumeDeepPieces &pieces,
+                                                const float z0,
+                                                const float t0,
+                                                const float z1,
+                                                const float t1)
+{
+  const float d = z1 - z0;
+  if (!(d > 0.0f)) {
+    return true;
+  }
+  const float linear_slope = (t1 - t0) / d;
+  const float log_slope = (t1 > 0.0f) ? logf(t1 / t0) / d : -FLT_MAX;
+  return linear_slope >= pieces.linear_slope_min && linear_slope <= pieces.linear_slope_max &&
+         log_slope >= pieces.log_slope_min && log_slope <= pieces.log_slope_max;
+}
+
+/* Adds the part of the segment from t_front to t_back behind the pieces so far, with the
+ * transmittance `transmittance` across it. Depths past the far clip count as the far clip. */
+ccl_device_inline void volume_deep_pieces_add(ccl_private VolumeDeepPieces &pieces,
+                                              const float t_front,
+                                              const float t_back,
+                                              const Spectrum transmittance)
+{
+  pieces.transmittance_to_back *= transmittance;
+  const float t1 = average(pieces.transmittance_to_back);
+  const float far = pieces.far;
+  const float z_front = fminf(t_front, far);
+  const float z_back = fminf(t_back, far);
+
+  if (pieces.num > 0) {
+    const int last = pieces.num - 1;
+    const float z0 = fminf(pieces.t_front[last], far);
+    const float t0 = volume_deep_piece_front_transmittance(pieces, last);
+    const float t_last = pieces.transmittance[last];
+    /* Behind the far clip, or behind all but the tolerance of the transmittance, nothing more
+     * can be told apart. */
+    bool merge = !(z_front < far);
+    if (!merge && pieces.tolerance > 0.0f) {
+      if (t0 <= pieces.tolerance) {
+        merge = true;
+      }
+      else {
+        volume_deep_pieces_constrain(pieces, z0, t0, fminf(pieces.t_back[last], far), t_last);
+        volume_deep_pieces_constrain(pieces, z0, t0, z_front, t_last);
+        merge = volume_deep_pieces_admit(pieces, z0, t0, z_back, t1);
+      }
+    }
+    if (merge) {
+      pieces.t_back[last] = t_back;
+      pieces.transmittance[last] = t1;
+      return;
+    }
+  }
+
+  if (pieces.num == pieces.most) {
+    /* Out of pieces: merge the neighbours, the new piece among them, whose merge errs least at
+     * the boundary it removes. */
+    int merge = 0;
+    float least = FLT_MAX;
+    for (int k = 0; k < pieces.num; k++) {
+      const bool with_new = (k + 1 == pieces.num);
+      const float z0 = fminf(pieces.t_front[k], far);
+      const float t0 = volume_deep_piece_front_transmittance(pieces, k);
+      const float z1 = with_new ? z_back : fminf(pieces.t_back[k + 1], far);
+      const float t_end = with_new ? t1 : pieces.transmittance[k + 1];
+      const float z_gap = with_new ? z_front : fminf(pieces.t_front[k + 1], far);
+      const float t_mid = pieces.transmittance[k];
+      const float error = fmaxf(
+          volume_deep_boundary_error(z0, t0, z1, t_end, fminf(pieces.t_back[k], far), t_mid),
+          volume_deep_boundary_error(z0, t0, z1, t_end, z_gap, t_mid));
+      if (error < least) {
+        least = error;
+        merge = k;
+      }
+    }
+    if (merge + 1 == pieces.num) {
+      const int last = pieces.num - 1;
+      const float z0 = fminf(pieces.t_front[last], far);
+      const float t0 = volume_deep_piece_front_transmittance(pieces, last);
+      const float t_last = pieces.transmittance[last];
+      pieces.linear_slope_min = -FLT_MAX;
+      pieces.linear_slope_max = FLT_MAX;
+      pieces.log_slope_min = -FLT_MAX;
+      pieces.log_slope_max = FLT_MAX;
+      if (t0 > pieces.tolerance) {
+        volume_deep_pieces_constrain(pieces, z0, t0, fminf(pieces.t_back[last], far), t_last);
+        volume_deep_pieces_constrain(pieces, z0, t0, z_front, t_last);
+      }
+      pieces.t_back[last] = t_back;
+      pieces.transmittance[last] = t1;
+      return;
+    }
+    pieces.t_back[merge] = pieces.t_back[merge + 1];
+    pieces.transmittance[merge] = pieces.transmittance[merge + 1];
+    for (int k = merge + 1; k + 1 < pieces.num; k++) {
+      pieces.t_front[k] = pieces.t_front[k + 1];
+      pieces.t_back[k] = pieces.t_back[k + 1];
+      pieces.transmittance[k] = pieces.transmittance[k + 1];
+    }
+    pieces.num--;
+  }
+
+  pieces.t_front[pieces.num] = t_front;
+  pieces.t_back[pieces.num] = t_back;
+  pieces.transmittance[pieces.num] = t1;
+  pieces.num++;
+  pieces.linear_slope_min = -FLT_MAX;
+  pieces.linear_slope_max = FLT_MAX;
+  pieces.log_slope_min = -FLT_MAX;
+  pieces.log_slope_max = FLT_MAX;
+}
+
+/* Adds t_front to t_back, of uniform optical depth optical_depth, cut where its opacity rises by
+ * equal steps (volume_deep_fine_opacity). Only the part before the far clip is cut; what lies past
+ * it goes in the last cut. */
+ccl_device_inline void volume_deep_pieces_add_uniform(ccl_private VolumeDeepPieces &pieces,
+                                                      const float t_front,
+                                                      const float t_back,
+                                                      const Spectrum optical_depth)
+{
+  const float length = t_back - t_front;
+  const float t_split = fminf(t_back, fmaxf(t_front, pieces.far));
+  const float density = average(optical_depth) / length;
+  int num = 1;
+  float opacity = 0.0f;
+  if (length > 0.0f && t_split > t_front && density > 0.0f &&
+      !(pieces.tolerance > 0.0f && average(pieces.transmittance_to_back) <= pieces.tolerance))
+  {
+    opacity = 1.0f - expf(-density * (t_split - t_front));
+    num = clamp((int)ceilf(opacity / volume_deep_fine_opacity(pieces.tolerance)),
+                1,
+                VOLUME_DEEP_MAX_FINE_PIECES);
+  }
+  if (num <= 1) {
+    volume_deep_pieces_add(pieces, t_front, t_back, exp(-optical_depth));
+    return;
+  }
+  float t = t_front;
+  for (int k = 0; k < num; k++) {
+    float t_next = t_back;
+    if (k + 1 < num) {
+      const float risen = opacity * (float)(k + 1) / (float)num;
+      t_next = clamp(t_front - logf(1.0f - risen) / density, t, t_split);
+    }
+    volume_deep_pieces_add(pieces, t, t_next, exp(-optical_depth * ((t_next - t) / length)));
+    t = t_next;
+  }
+}
+
+/* The deep_transmitted a camera path carries on with past the volume segment result integrated:
+ * its throughput's share, as the colour pass's alpha follows the throughput, and none when it
+ * scatters there or ends. */
+ccl_device_inline float volume_deep_continued_weight(
+    const IntegratorState state, const ccl_private VolumeIntegrateResult &result)
+{
+  if (result.indirect_scatter ||
+      (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_TERMINATE_IN_NEXT_VOLUME) ||
+      INTEGRATOR_STATE(state, path, continuation_probability) == 0.0f)
+  {
+    return 0.0f;
+  }
+  return INTEGRATOR_STATE(state, path, deep_transmitted) *
+         safe_divide(average(result.indirect_throughput),
+                     average(INTEGRATOR_STATE(state, path, throughput)));
+}
+
+/* Whether the camera path's segment goes in deep samples: when its pieces have opacity, or when
+ * the path stops in it, which its own tracking decides apart from the pieces' estimate. */
+ccl_device_inline bool volume_deep_pieces_written(KernelGlobals kg,
+                                                  const IntegratorState state,
+                                                  const ccl_private VolumeDeepPieces &pieces,
+                                                  const ccl_private VolumeIntegrateResult &result)
+{
+  if (!kernel_data.film.deep_samples_ptr || !kernel_data.film.deep_sample_counts_ptr) {
+    return false;
+  }
+  return (pieces.num > 0 && saturatef(pieces.transmittance[pieces.num - 1]) < 1.0f) ||
+         film_deep_stop(state, volume_deep_continued_weight(state, result)) > 0.0f;
+}
+
+/* Writes the camera ray's segment as a deep sample a piece, front to back. The path stops in the
+ * segment with the deep weight it does not carry on with (film_deep_stop), shared out over the
+ * pieces by their share of the segment's opacity: the transmittance in front of a piece less that
+ * to its back. A piece too transparent to matter hands its share on to the one behind it. Where
+ * the pieces' estimate found no opacity the stop is shared by length. emission, the light the
+ * segment sent towards the camera, is shared out over the pieces the same way, as a uniform volume
+ * emits it. result.deep_*_slot gets the samples holding the direct and indirect scatter positions,
+ * whose light goes to them, and the back sample, which a path going on through the volume keeps.
+ */
+ccl_device_inline void volume_write_deep_pieces(KernelGlobals kg,
+                                                const IntegratorState state,
+                                                const ccl_private Ray *ccl_restrict ray,
+                                                const int object,
+                                                ccl_private VolumeDeepPieces &pieces,
+                                                const Spectrum emission,
+                                                ccl_private VolumeIntegrateResult &result)
+{
+  ccl_global float *deep_samples = (ccl_global float *)kernel_data.film.deep_samples_ptr;
+  ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
+                                                kernel_data.film.deep_sample_counts_ptr;
+  const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
+  const float stop = film_deep_stop(state, volume_deep_continued_weight(state, result));
+  const float far = volume_deep_far(kg);
+  if (pieces.num == 0) {
+    volume_deep_pieces_add(pieces, ray->tmin, ray->tmax, one_spectrum());
+  }
+
+  /* Transmittances that never rise towards the back, ending at the segment's. */
+  const int last = pieces.num - 1;
+  pieces.transmittance[last] = saturatef(pieces.transmittance[last]);
+  for (int k = last - 1; k >= 0; k--) {
+    pieces.transmittance[k] = clamp(pieces.transmittance[k], pieces.transmittance[k + 1], 1.0f);
+  }
+  const float opacity = 1.0f - pieces.transmittance[last];
+  const bool by_opacity = opacity > 0.0f;
+  float length = 0.0f;
+  for (int k = 0; !by_opacity && k <= last; k++) {
+    length += fminf(pieces.t_back[k], far) - fminf(pieces.t_front[k], far);
+  }
+  const bool by_length = !by_opacity && length > 0.0f;
+
+  /* The pieces holding the scatter positions: the first reaching back to them. */
+  int direct_piece = pieces.num;
+  int indirect_piece = pieces.num;
+  for (int k = last; k >= 0; k--) {
+    if (result.direct_scatter && result.direct_t <= pieces.t_back[k]) {
+      direct_piece = k;
+    }
+    if (result.indirect_scatter && result.indirect_t <= pieces.t_back[k]) {
+      indirect_piece = k;
+    }
+  }
+  if (result.direct_scatter && direct_piece == pieces.num) {
+    direct_piece = last;
+  }
+  if (result.indirect_scatter && indirect_piece == pieces.num) {
+    indirect_piece = last;
+  }
+
+  uint32_t direct_slot = DEEP_SLOT_NONE;
+  uint32_t indirect_slot = DEEP_SLOT_NONE;
+  uint32_t back_slot = DEEP_SLOT_NONE;
+  float in_front = 1.0f;
+  float t_front = pieces.t_front[0];
+  float behind = 1.0f;
+  for (int k = 0; k <= last; k++) {
+    /* The piece's part of the stop: by opacity, else by length with the rest to the last piece. */
+    float share;
+    if (by_opacity) {
+      share = (in_front - pieces.transmittance[k]) / opacity;
+    }
+    else if (by_length && k < last) {
+      share = (fminf(pieces.t_back[k], far) - fminf(pieces.t_front[k], far)) / length;
+    }
+    else {
+      share = (k < last) ? 0.0f : behind;
+    }
+    if (k < last && !((by_opacity ? share * opacity : share) > 1e-6f)) {
+      continue;
+    }
+    if (by_opacity) {
+      in_front = pieces.transmittance[k];
+    }
+    else {
+      behind -= share;
+    }
+    const float t_back = pieces.t_back[k];
+    const float piece_front = t_front;
+    if (k < last) {
+      t_front = pieces.t_front[k + 1];
+    }
+    if (!(share > 0.0f)) {
+      continue;
+    }
+    /* Volumes with no surface behind them end at the far clip, like the background. */
+    const float z_front = camera_z_depth(kg, ray->P + ray->D * fminf(piece_front, far));
+    const float z_back = camera_z_depth(kg, ray->P + ray->D * fminf(t_back, far));
+    const uint32_t slot = film_write_deep_sample_volume(
+        kg, pixel_index, deep_samples, deep_sample_counts, object, stop * share, z_front, z_back);
+    if (slot == DEEP_SLOT_NONE) {
+      continue;
+    }
+    if (!is_zero(emission)) {
+      film_deep_add_light(kg, slot, emission * share);
+    }
+    if (direct_slot == DEEP_SLOT_NONE && direct_piece <= k) {
+      direct_slot = slot;
+    }
+    if (indirect_slot == DEEP_SLOT_NONE && indirect_piece <= k) {
+      indirect_slot = slot;
+    }
+    back_slot = slot;
+  }
+
+  if (back_slot == DEEP_SLOT_NONE) {
+    return;
+  }
+  result.deep_written = true;
+  result.deep_direct_slot = (direct_slot != DEEP_SLOT_NONE) ? direct_slot : back_slot;
+  result.deep_indirect_slot = (indirect_slot != DEEP_SLOT_NONE) ? indirect_slot : back_slot;
+  result.deep_back_slot = back_slot;
+}
+
+/* The camera ray's segment through a volume as deep pieces: each octree segment that can hold
+ * density is cut into lengths of at most volume_deep_fine_opacity by its majorant, and those
+ * merge as far as the tolerance lets them. Marched on its own rather than taken from the path's
+ * tracking, which stops where the path scatters or is terminated and would leave the deep samples
+ * too transparent. */
+ccl_device_inline void volume_deep_pieces_null_scattering(KernelGlobals kg,
+                                                          const IntegratorState state,
+                                                          const ccl_private Ray *ccl_restrict ray,
+                                                          ccl_private ShaderData *ccl_restrict sd,
+                                                          RNGState rng_state,
+                                                          ccl_private VolumeDeepPieces &pieces)
+{
+  volume_deep_pieces_init(kg, pieces);
+  path_state_rng_scramble(&rng_state, 0x5d1c7a3b);
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  const float fine_optical_depth = -logf(1.0f - volume_deep_fine_opacity(pieces.tolerance));
+
+  OctreeTracing octree(ray->tmin);
+  if (!volume_octree_setup<false>(
+          kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+  {
+    return;
+  }
+  for (int segment = 0; segment < VOLUME_MAX_STEPS; segment++) {
+    if (octree.sigma.max > 0.0f && !octree.t.is_empty()) {
+      const float t_split = fminf(octree.t.max, fmaxf(octree.t.min, pieces.far));
+      int num = 1;
+      if (!(pieces.tolerance > 0.0f && average(pieces.transmittance_to_back) <= pieces.tolerance))
+      {
+        num = clamp((int)ceilf(octree.sigma.max * (t_split - octree.t.min) / fine_optical_depth),
+                    1,
+                    VOLUME_DEEP_MAX_FINE_PIECES);
+      }
+      const float part_length = (t_split - octree.t.min) / (float)num;
+      float t_from = octree.t.min;
+      for (int part = 0; part < num; part++) {
+        const float t_to = (part + 1 < num) ? octree.t.min + part_length * (float)(part + 1) :
+                                              octree.t.max;
+        const Spectrum transmittance = volume_transmittance<false>(kg,
+                                                                   state,
+                                                                   ray,
+                                                                   sd,
+                                                                   octree.sigma.range(),
+                                                                   {t_from, t_to},
+                                                                   &rng_state,
+                                                                   path_visibility,
+                                                                   path_flag);
+        volume_deep_pieces_add(pieces, t_from, t_to, transmittance);
+        rng_state.rng_offset += PRNG_BOUNCE_NUM;
+        t_from = t_to;
+      }
+    }
+    rng_state.rng_offset += PRNG_BOUNCE_NUM;
+    if (!volume_octree_advance<false>(
+            kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree))
+    {
+      break;
+    }
+  }
+}
+#  endif
+
 /* Homogeneous volume distance sampling, using analytic solution to avoid drawing multiple samples
  * with the reservoir.
  * Decide the indirect scatter probability, and sample an indirect scatter position inside the
@@ -1733,36 +2222,10 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
     guiding_record_volume_emission(kg, state, emission);
   }
 
-  /* Deep output: homogeneous volume sample. */
 #  ifdef __DEEP_OUTPUT__
-  /* Write deep sample for homogeneous volume (alpha-only, RGB=0).
-   * Volume color is applied via deep recolor in compositing. */
   if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
-    /* Only write if volume has extinction (opacity). */
-    if (!is_zero(coeff.sigma_t)) {
-      ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                      kernel_data.film.deep_samples_ptr;
-      ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
-                                                    kernel_data.film.deep_sample_counts_ptr;
-      if (deep_samples && deep_sample_counts) {
-        const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-
-        /* Calculate front and back Z depths from ray entry/exit positions. */
-        float3 P_front = ray->P + ray->D * ray->tmin;
-        float3 P_back = ray->P + ray->D * ray->tmax;
-        float z_front = camera_z_depth(kg, P_front);
-        float z_back = camera_z_depth(kg, P_back);
-
-        /* Volume opacity: 1 - transmittance. */
-        const Spectrum local_transmittance = volume_color_transmittance(coeff.sigma_t, ray_length);
-        float alpha = 1.0f - average(local_transmittance);
-        alpha = saturatef(alpha);
-
-        /* Write alpha-only sample (RGB=0), color applied via deep recolor. */
-        INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-            kg, pixel_index, deep_samples, deep_sample_counts, alpha, z_front, z_back);
-      }
-    }
+    volume_deep_pieces_add_uniform(
+        vstate.deep_pieces, ray->tmin, ray->tmax, coeff.sigma_t * ray_length);
   }
 #  endif
 
@@ -1863,6 +2326,13 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
     ccl_private VolumeIntegrateState &vstate,
     ccl_private VolumeIntegrateResult &result)
 {
+#  ifdef __DEEP_OUTPUT__
+  /* Marched before the path's tracking, which shades sd after. */
+  if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
+    volume_deep_pieces_null_scattering(kg, state, ray, sd, rng_state, vstate.deep_pieces);
+  }
+#  endif
+
   OctreeTracing octree(ray->tmin);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
@@ -1885,58 +2355,11 @@ ccl_device_forceinline void volume_integrate_heterogeneous(
   volume_equiangular_transmittance(
       kg, state, ray, octree.sigma, octree.t, sd, &rng_state, vstate, result);
 
-  /* Deep output: unbiased volume segments. */
-#  ifdef __DEEP_OUTPUT__
-  /* Track accumulated transmittance for deep output. */
-  float prev_transmittance = vstate.transmittance;
-  const bool write_deep = kernel_data.film.use_deep_output &&
-                          (INTEGRATOR_STATE(state, path, bounce) == 0);
-  ccl_global KernelDeepSample *deep_samples = nullptr;
-  ccl_global uint32_t *deep_sample_counts = nullptr;
-  uint32_t pixel_index = 0;
-
-  if (write_deep) {
-    deep_samples = (ccl_global KernelDeepSample *)kernel_data.film.deep_samples_ptr;
-    deep_sample_counts = (ccl_global uint32_t *)kernel_data.film.deep_sample_counts_ptr;
-    pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-  }
-#  endif
-
   while (volume_integrate_advance(
       kg, ray, sd, state, &rng_state, path_visibility, path_flag, octree, vstate, result))
   {
     const float sigma_max = octree.sigma.max * vstate.majorant_scale;
     volume_integrate_step_scattering(kg, state, ray, sigma_max, sd, vstate, result, reservoir);
-
-    /* Deep output: per-segment samples. */
-#  ifdef __DEEP_OUTPUT__
-    /* Write deep sample for this octree node segment in unbiased mode.
-     * We compute segment alpha from the change in throughput over this segment. */
-    if (write_deep && deep_samples && deep_sample_counts) {
-      /* Estimate segment opacity from ratio-tracking transmittance change.
-       * transmittance = vstate.transmittance / prev_transmittance
-       * alpha = 1 - transmittance */
-      const float transmittance_ratio = (prev_transmittance > 0.0f) ?
-                                            (vstate.transmittance / prev_transmittance) :
-                                            0.0f;
-      float segment_alpha = 1.0f - saturatef(transmittance_ratio);
-
-      const float deep_segment_alpha_epsilon = 1e-6f;
-      if (segment_alpha > deep_segment_alpha_epsilon) {
-        /* Calculate front and back Z depths from octree segment. */
-        float3 P_front = ray->P + ray->D * octree.t.min;
-        float3 P_back = ray->P + ray->D * octree.t.max;
-        float z_front = camera_z_depth(kg, P_front);
-        float z_back = camera_z_depth(kg, P_back);
-
-        INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-            kg, pixel_index, deep_samples, deep_sample_counts, segment_alpha, z_front, z_back);
-      }
-
-      /* Update previous transmittance for next segment. */
-      prev_transmittance = vstate.transmittance;
-    }
-#  endif
 
     if (volume_integrate_should_stop(result)) {
       break;
@@ -2038,6 +2461,13 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
   /* Initialize volume integration result. */
   volume_integrate_result_init(state, ray, vstate, equiangular_coeffs, result);
 
+#  ifdef __DEEP_OUTPUT__
+  /* The camera ray's segment is written as deep pieces, at the scatter positions found. */
+  const bool write_deep = kernel_data.film.use_deep_output &&
+                          (INTEGRATOR_STATE(state, path, bounce) == 0);
+  volume_deep_pieces_init(kg, vstate.deep_pieces);
+#  endif
+
   if (volume_is_homogeneous<false>(kg, state)) {
     volume_integrate_homogeneous(
         kg, state, ray, sd, rng_state, render_buffer, vstate, equiangular_coeffs.t_range, result);
@@ -2049,6 +2479,16 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
   volume_direct_scatter_mis(ray, vstate, equiangular_coeffs, result);
 
   /* Write accumulated emission. */
+  uint32_t emission_deep_slot = INTEGRATOR_STATE(state, path, deep_slot);
+#  ifdef __DEEP_OUTPUT__
+  /* The pieces share the emission out among themselves. */
+  const bool write_deep_pieces = write_deep &&
+                                 volume_deep_pieces_written(kg, state, vstate.deep_pieces, result);
+  if (write_deep_pieces) {
+    emission_deep_slot = DEEP_SLOT_NONE;
+  }
+#  endif
+  Spectrum emission = zero_spectrum();
   if (!is_zero(vstate.emission)) {
     if (light_link_object_match(kg, light_link_receiver_forward(kg, state), sd->object)) {
       /* Deep output: emission depth. */
@@ -2059,15 +2499,22 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
         volume_depth = camera_z_depth(kg, P);
       }
 #  endif
-      film_write_volume_emission(
-          kg,
-          state,
-          vstate.emission,
-          render_buffer,
-          volume_depth,
-          object_lightgroup(kg, sd->object));
+      emission = film_write_volume_emission(kg,
+                                            state,
+                                            vstate.emission,
+                                            render_buffer,
+                                            volume_depth,
+                                            object_lightgroup(kg, sd->object),
+                                            emission_deep_slot);
     }
   }
+#  ifdef __DEEP_OUTPUT__
+  if (write_deep_pieces) {
+    volume_write_deep_pieces(kg, state, ray, sd->object, vstate.deep_pieces, emission, result);
+  }
+#  else
+  (void)emission;
+#  endif
 
 #  ifdef __DENOISING_FEATURES__
   /* Write denoising features. */
@@ -2215,6 +2662,37 @@ ccl_device void volume_shadow_ray_marching(KernelGlobals kg,
 
   *throughput = tp;
 }
+
+#  ifdef __DEEP_OUTPUT__
+/* The camera ray's segment through a volume as deep pieces: a step with any opacity at a time,
+ * each cut by opacity as a stretch of uniform density (a volume of uniform density is one step).
+ * Marched to the end of the ray, not just to where the path scatters. */
+ccl_device_inline void volume_deep_pieces_ray_marching(KernelGlobals kg,
+                                                       const IntegratorState state,
+                                                       const ccl_private Ray *ccl_restrict ray,
+                                                       ccl_private ShaderData *ccl_restrict sd,
+                                                       const ccl_private RNGState *ccl_restrict
+                                                           rng_state,
+                                                       const float object_step_size,
+                                                       ccl_private VolumeDeepPieces &pieces)
+{
+  volume_deep_pieces_init(kg, pieces);
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+
+  VolumeStep vstep;
+  volume_step_init<false>(kg, rng_state, object_step_size, ray->tmin, ray->tmax, &vstep);
+
+  for (int step = 0; volume_ray_marching_advance(step, ray, &sd->P, vstep); step++) {
+    const Spectrum sigma_t = volume_shader_eval_extinction<false>(
+        kg, state, sd, path_visibility, path_flag);
+    const float dt = vstep.t.length();
+    if (average(volume_color_transmittance(sigma_t, dt)) < 1.0f - 1e-6f) {
+      volume_deep_pieces_add_uniform(pieces, vstep.t.min, vstep.t.max, sigma_t * dt);
+    }
+  }
+}
+#  endif
 
 struct VolumeRayMarchingState {
   /* Random numbers for scattering. */
@@ -2421,8 +2899,16 @@ ccl_device_forceinline void volume_integrate_ray_marching(
                                  throughput;
   result.indirect_throughput = throughput;
 #  ifdef __DEEP_OUTPUT__
+  /* The camera ray's segment as deep pieces, written at the scatter positions found. Marched
+   * before the path's own steps, which shade sd after. */
   const bool write_deep = kernel_data.film.use_deep_output &&
                           (INTEGRATOR_STATE(state, path, bounce) == 0);
+  VolumeDeepPieces deep_pieces;
+  deep_pieces.num = 0;
+  if (write_deep) {
+    volume_deep_pieces_ray_marching(
+        kg, state, ray, sd, rng_state, object_step_size, deep_pieces);
+  }
 #  endif
 
   /* Equiangular sampling: compute distance and PDF in advance. */
@@ -2464,44 +2950,6 @@ ccl_device_forceinline void volume_integrate_ray_marching(
         }
       }
 
-      /* Deep output: ray-marched segments. */
-#  ifdef __DEEP_OUTPUT__
-      /* Write deep sample for this volume segment (alpha-only, RGB=0).
-       * Volume color is applied via deep recolor in compositing.
-       *
-       * We write PER-SEGMENT alpha (opacity of just this segment),
-       * not accumulated. Deep compositing expects each sample to represent
-       * independent opacity - the compositor will accumulate front-to-back. */
-      if (write_deep) {
-        /* Per-segment opacity from physical transmittance.
-         * This avoids throughput-ratio artifacts and lets Deep Recolor scale to match
-         * the Combined alpha. */
-        float segment_alpha = 1.0f - saturatef(average(transmittance));
-
-        /* Only write deep sample if segment has meaningful opacity. */
-        const float deep_segment_alpha_epsilon = 1e-6f;
-        if (segment_alpha > deep_segment_alpha_epsilon) {
-          ccl_global KernelDeepSample *deep_samples = (ccl_global KernelDeepSample *)
-                                                          kernel_data.film.deep_samples_ptr;
-          ccl_global uint32_t *deep_sample_counts = (ccl_global uint32_t *)
-                                                        kernel_data.film.deep_sample_counts_ptr;
-          if (deep_samples && deep_sample_counts) {
-            const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-
-            /* Calculate front and back Z depths from ray positions. */
-            float3 P_front = ray->P + ray->D * vstep.t.min;
-            float3 P_back = ray->P + ray->D * vstep.t.max;
-            float z_front = camera_z_depth(kg, P_front);
-            float z_back = camera_z_depth(kg, P_back);
-
-            /* Write per-segment alpha (RGB=0), color applied via deep recolor. */
-            INTEGRATOR_STATE_WRITE(state, path, deep_slot) = film_write_deep_sample_volume(
-                kg, pixel_index, deep_samples, deep_sample_counts, segment_alpha, z_front, z_back);
-          }
-        }
-      }
-#  endif
-
       if (closure_flag & SD_SCATTER) {
 #  ifdef __DENOISING_FEATURES__
         /* Accumulate albedo for denoising features. */
@@ -2527,14 +2975,35 @@ ccl_device_forceinline void volume_integrate_ray_marching(
     }
   }
 
-  /* Write accumulated emission (deep samples already written per-step above). */
+  /* Write accumulated emission. */
+  uint32_t emission_deep_slot = INTEGRATOR_STATE(state, path, deep_slot);
+#  ifdef __DEEP_OUTPUT__
+  /* The pieces share the emission out among themselves. */
+  const bool write_deep_pieces = write_deep &&
+                                 volume_deep_pieces_written(kg, state, deep_pieces, result);
+  if (write_deep_pieces) {
+    emission_deep_slot = DEEP_SLOT_NONE;
+  }
+#  endif
+  Spectrum emission = zero_spectrum();
   if (!is_zero(accum_emission)) {
     if (light_link_object_match(kg, light_link_receiver_forward(kg, state), sd->object)) {
-      /* Pass -1 depth to skip deep sample writing - already handled per-step. */
-      film_write_volume_emission(
-          kg, state, accum_emission, render_buffer, -1.0f, object_lightgroup(kg, sd->object));
+      emission = film_write_volume_emission(kg,
+                                            state,
+                                            accum_emission,
+                                            render_buffer,
+                                            -1.0f,
+                                            object_lightgroup(kg, sd->object),
+                                            emission_deep_slot);
     }
   }
+#  ifdef __DEEP_OUTPUT__
+  if (write_deep_pieces) {
+    volume_write_deep_pieces(kg, state, ray, sd->object, deep_pieces, emission, result);
+  }
+#  else
+  (void)emission;
+#  endif
 
 #  ifdef __DENOISING_FEATURES__
   /* Write denoising features. */
@@ -2844,6 +3313,15 @@ volume_integrate_event(KernelGlobals kg,
                                              0.0f :
                                              INTEGRATOR_STATE(
                                                  state, path, continuation_probability);
+#  ifdef __DEEP_OUTPUT__
+  /* The light found from here on goes to the deep sample of the volume where it is scattered;
+   * the path going on through the volume keeps the back one. */
+  if (result.deep_written) {
+    INTEGRATOR_STATE_WRITE(state, path, deep_slot) = (continuation_probability == 0.0f) ?
+                                                         result.deep_back_slot :
+                                                         result.deep_direct_slot;
+  }
+#  endif
   if (continuation_probability == 0.0f) {
     return VOLUME_PATH_MISSED;
   }
@@ -2908,6 +3386,14 @@ volume_integrate_event(KernelGlobals kg,
                                   ls);
   }
 
+#  ifdef __DEEP_OUTPUT__
+  if (result.deep_written) {
+    INTEGRATOR_STATE_WRITE(state, path, deep_slot) = result.indirect_scatter ?
+                                                         result.deep_indirect_slot :
+                                                         result.deep_back_slot;
+  }
+#  endif
+
   /* Indirect light.
    *
    * Only divide throughput by continuation_probability if we scatter. For the attenuation
@@ -2922,6 +3408,11 @@ volume_integrate_event(KernelGlobals kg,
 #  endif
     result.indirect_throughput /= continuation_probability;
   }
+#  ifdef __DEEP_OUTPUT__
+  else if (kernel_data.film.use_deep_output && (INTEGRATOR_STATE(state, path, bounce) == 0)) {
+    film_deep_continue(state, volume_deep_continued_weight(state, result));
+  }
+#  endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) = result.indirect_throughput;
 
   if (result.indirect_scatter) {

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,8 +58,9 @@ class DeepOutputDriver {
   explicit DeepOutputDriver(Device *device);
   ~DeepOutputDriver();
 
-  /* Initialize for a new render with given dimensions and settings. */
-  void reset(int width, int height, int max_samples_per_pixel);
+  /* Initialize for a new render with given dimensions and settings: stride is the floats of a
+   * sample slot (DeepSlotStride). */
+  void reset(int width, int height, int max_samples_per_pixel, int stride);
 
   /* Clear deep sample buffers between renders without reallocating. */
   void clear_device_buffers();
@@ -90,24 +92,36 @@ class DeepOutputDriver {
   /* Set the callback function for writing deep EXR files. */
   void set_write_callback(DeepExrWriteCallback callback);
 
-  /* Set beauty buffer for uniform RGB and alpha normalization.
-   * The buffer should contain RGBA floats, size = width * height * 4. */
-  void set_beauty_buffer(const float *rgba_buffer, int width, int height);
-
   /* Get processed deep data for compositor storage.
    * Uses std::vector to match Blender render/imbuf API expectations.
-   * Returns a newly allocated vector that becomes owned by the caller.
-   * Must call set_beauty_buffer first for Deep Recolor. */
+   * Returns a newly allocated vector that becomes owned by the caller. */
   std::vector<std::vector<blender::DeepSample>> *get_processed_deep_data();
 
   /* Get deep output dimensions. */
   int get_width() const { return width_; }
   int get_height() const { return height_; }
   int get_max_samples_per_pixel() const { return max_samples_per_pixel_; }
+  int get_stride() const
+  {
+    return stride_;
+  }
 
   /* Sync per-device deep buffers and update kernel data with device-specific pointers. */
   void sync_device_buffers(const vector<SliceParams> &slices);
   void update_device_kernel_data(const KernelData &base_data);
+
+  /* Why the buffers of this reset could not be allocated (the render then goes on without deep
+   * samples); empty when they were. */
+  const std::string &get_failure() const
+  {
+    return failure_;
+  }
+
+  /* Bytes the kernel's deep buffers take on all devices. */
+  uint64_t get_allocated_bytes() const
+  {
+    return allocated_bytes_;
+  }
 
  private:
   bool enabled_ = false;
@@ -116,8 +130,11 @@ class DeepOutputDriver {
   int width_ = 0;
   int height_ = 0;
   int max_samples_per_pixel_ = 0;
+  int stride_ = DEEP_STRIDE_FULL;
   int compression_ = 1; /* ZIPS by default */
   bool use_half_float_ = false;
+  std::string failure_;
+  std::atomic<uint64_t> allocated_bytes_ = 0;
 
   struct DeepBufferSlice {
     Device *device = nullptr;
@@ -148,18 +165,15 @@ class DeepOutputDriver {
     int window_width = 0;
     int window_height = 0;
     int max_samples = 0;
+    int stride = 0;
     vector<uint32_t> sample_counts;
-    vector<DeepSampleData> sample_data;
+    vector<float> sample_data;
   };
 
   vector<DeepBufferSlice> device_buffers_;
   Device *device_ = nullptr;
 
   DeepExrWriteCallback write_callback_;
-
-  /* Beauty buffer for uniform RGB and alpha normalization. */
-  vector<float> beauty_buffer_;
-  bool use_beauty_buffer_ = false;
 
   /* Stored as std::vector to match Blender's IMB_exr_save_deep API. */
   unique_ptr<std::vector<std::vector<blender::DeepSample>>> processed_cache_;
@@ -171,9 +185,9 @@ class DeepOutputDriver {
   bool build_device_estimates(const vector<SliceParams> &slices,
                               int max_samples,
                               vector<DeviceEstimate> &estimates) const;
-  bool check_device_memory(const vector<DeviceEstimate> &estimates) const;
+  bool check_device_memory(const vector<DeviceEstimate> &estimates, std::string &failure) const;
   vector<DeepBufferSnapshot> snapshot_device_buffers();
-  void init_device_buffers(const vector<SliceParams> &slices, int max_samples);
+  void init_device_buffers(const vector<SliceParams> &slices, int max_samples, bool allocate);
   void restore_snapshots(const vector<DeepBufferSnapshot> &snapshots);
   void init_processed_cache();
   void merge_slice_into_cache(const DeepBufferSlice &slice,
@@ -181,23 +195,8 @@ class DeepOutputDriver {
                               vector<uint8_t> &pixel_written,
                               bool &overlap_logged);
   void populate_pixel_samples(size_t global_idx,
-                              int count,
-                              const DeepSampleData *sample_data,
-                              int offset);
-  void get_beauty_pixel(size_t global_idx,
-                        float &beauty_r,
-                        float &beauty_g,
-                        float &beauty_b,
-                        float &beauty_a) const;
-  void compute_scaled_alphas(const DeepSampleData *sample_data,
-                             int offset,
-                             int count,
-                             float beauty_a,
-                             vector<float> &scaled_alphas,
-                             float &beauty_r,
-                             float &beauty_g,
-                             float &beauty_b);
-
+                              const vector<DeepSampleData> &samples,
+                              uint32_t path_count);
   std::vector<std::vector<blender::DeepSample>> *ensure_processed_cache();
 };
 

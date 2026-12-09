@@ -23,6 +23,15 @@
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
+/* The AOV that turns deep output on. Its render buffer holds the flattened deep image, and its
+ * GetResource() the per-pixel samples, a Natron::HydraDeepBuffer (natron/HydraDeepBuffer.h), once
+ * the render has converged. */
+inline const PXR_NS::TfToken &HdCyclesDeepAovToken()
+{
+  static const PXR_NS::TfToken token("cycles:deep");
+  return token;
+}
+
 struct SceneLock {
   SceneLock(const PXR_NS::HdRenderParam *renderParam);
   ~SceneLock();
@@ -181,6 +190,20 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
    * geometry synced again: Hydra syncs them only when the scene changes. */
   bool SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
 
+  /* An Opacity Only deep output traces camera paths through transparency alone, at a fixed
+   * sample count: the integrator's max_bounce, use_direct_light, use_denoise and
+   * use_adaptive_sampling are overridden while the bindings ask for it, and the values set before
+   * come back when they no longer do. The caller holds the scene lock. */
+  void SetOpacityOnly(bool opacityOnly);
+
+  /* Puts back the values Opacity Only overrides, true when it was overriding them; a setting
+   * changes between this and SetOpacityOnly(true), which overrides them again. The caller holds
+   * the scene lock. */
+  bool ReleaseOpacityOnly();
+
+  /* The value set for an integrator socket Opacity Only overrides while it does, else empty. */
+  PXR_NS::VtValue GetOpacityOnlyUserValue(const std::string &socketName) const;
+
   /* The primvars the requested AOVs read. The caller holds the scene lock. */
   const std::vector<CCL_NS::ustring> &GetPrimvarAovs() const
   {
@@ -309,6 +332,14 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   bool _uvPass = false;
   std::optional<bool> _backgroundTransparent;
   std::optional<CCL_NS::ustring> _backgroundLightgroup;
+  /* The integrator values set before Opacity Only overrode them (SetOpacityOnly). */
+  struct OpacityOnlyUserValues {
+    int maxBounce = 0;
+    bool useDirectLight = true;
+    bool useDenoise = false;
+    bool useAdaptiveSampling = false;
+  };
+  std::optional<OpacityOnlyUserValues> _opacityOnlyUserValues;
   bool _defaultBackgroundTransparent = false;
   std::optional<bool> _motionBlur;
   float _motionShutterOpen = 0.0f;
