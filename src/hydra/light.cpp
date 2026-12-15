@@ -346,6 +346,22 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
         ImageSlotTextureNode *textureNode = nullptr;
         if (_lightType == HdPrimTypeTokens->domeLight) {
           Transform tfm = _object->get_tfm();
+          /* DomeLight_1 turns the dome to its pole axis by this offset, applied to the dome only
+           * and before its transform, as Storm does. */
+          if (auto offsetDs = HdSampledDataSource::Cast(
+                  lightContainer->Get(HdLightTokens->domeOffset)))
+          {
+            const VtValue offset = offsetDs->GetValue(0.0f);
+            if (offset.IsHolding<GfMatrix4d>()) {
+              tfm = tfm * convert_transform(offset.UncheckedGet<GfMatrix4d>());
+            }
+          }
+          /* A USD dome's latlong map has its pole on local +Y, longitude 0 on +Z and longitude
+           * pi/2 on +X; the environment texture puts its pole on +Z, its centre on +X and a
+           * quarter turn left on +Y. So the texture's X, Y and Z are the dome's Z, X and Y. */
+          tfm = tfm * make_transform(0.0f, 1.0f, 0.0f, 0.0f,
+                                     0.0f, 0.0f, 1.0f, 0.0f,
+                                     1.0f, 0.0f, 0.0f, 0.0f);
           transform_set_column(&tfm, 3, zero_float3());  // Remove translation
 
           TextureCoordinateNode *coordNode = graph->create_node<TextureCoordinateNode>();
