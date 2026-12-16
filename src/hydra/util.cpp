@@ -280,7 +280,15 @@ void ApplyPrimvars(AttributeSet &attributes,
   Attribute *const attr = attributes.add(name, attrType, elem);
   attr->std = std;
 
-  assert(size == attr->data_sizeof() * attr->size);
+  if (size != attr->data_sizeof() * attr->size) {
+    TF_WARN("Primvar '%s' has %zu elements, but the attribute expects %zu; ignoring it",
+            name.c_str(),
+            size / attr->data_sizeof(),
+            static_cast<size_t>(attr->size));
+    attributes.remove(attr);
+    return;
+  }
+
   std::memcpy(attr->data_for_write(), data, size);
 }
 
