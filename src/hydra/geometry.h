@@ -76,7 +76,6 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
 
   void PopulateLightgroup(const PXR_NS::HdContainerDataSourceHandle &primDs);
 
-  /* The prim's visibility and object settings onto one of its instances. */
   void ApplyObjectSettings(CCL_NS::Object *instance) const;
 
   const HdCyclesSession *_session = nullptr;
