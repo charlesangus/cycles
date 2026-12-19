@@ -492,6 +492,10 @@ void HdCyclesLight::Initialize(HdRenderParam *renderParam)
   _object->set_geometry(_light);
   _object->set_random_id(hash_uint2(hash_string(_light->name.c_str()), 0));
   _object->set_visibility(PATH_RAY_VISIBILITY_ALL & ~PATH_RAY_VISIBILITY_CAMERA);
+  /* On a light the flag says whether it lights the shadow catcher pass, as Blender's lights do by
+   * default. The object default leaves every light out of the pass's unshadowed lighting, which
+   * the catcher's lit colour is divided by, and unshadowed ground then reads far above 1. */
+  _object->set_is_shadow_catcher(true);
 
   Shader *const shader = lock.scene->create_node<Shader>();
   array<Node *> used_shaders;
