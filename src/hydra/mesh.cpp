@@ -117,30 +117,6 @@ const HdCyclesSubdivisionSettings &SubdivisionSettings(HdSceneDelegate *sceneDel
   return session ? session->subdivision : defaults;
 }
 
-// A number or a one-element array of one, as a constant primvar may be authored
-std::optional<double> ConstantNumber(const VtValue &value)
-{
-  if (value.IsHolding<float>()) {
-    return value.UncheckedGet<float>();
-  }
-  if (value.IsHolding<double>()) {
-    return value.UncheckedGet<double>();
-  }
-  if (value.IsHolding<int>()) {
-    return value.UncheckedGet<int>();
-  }
-  if (value.IsHolding<VtFloatArray>() && value.GetArraySize() == 1) {
-    return value.UncheckedGet<VtFloatArray>()[0];
-  }
-  if (value.IsHolding<VtDoubleArray>() && value.GetArraySize() == 1) {
-    return value.UncheckedGet<VtDoubleArray>()[0];
-  }
-  if (value.IsHolding<VtIntArray>() && value.GetArraySize() == 1) {
-    return value.UncheckedGet<VtIntArray>()[0];
-  }
-  return std::nullopt;
-}
-
 const TfToken &DicingRatePrimvar()
 {
   static const TfToken name("cycles:dicing_rate");

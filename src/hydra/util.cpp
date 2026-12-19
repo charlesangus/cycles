@@ -201,6 +201,97 @@ TfTokenVector PrimvarNamesAtInterpolation(const HdPrimvarsSchema &primvars,
   return result;
 }
 
+std::optional<double> ConstantNumber(const VtValue &value)
+{
+  if (value.IsHolding<float>()) {
+    return value.UncheckedGet<float>();
+  }
+  if (value.IsHolding<double>()) {
+    return value.UncheckedGet<double>();
+  }
+  if (value.IsHolding<int>()) {
+    return value.UncheckedGet<int>();
+  }
+  if (value.IsHolding<VtFloatArray>() && value.GetArraySize() == 1) {
+    return value.UncheckedGet<VtFloatArray>()[0];
+  }
+  if (value.IsHolding<VtDoubleArray>() && value.GetArraySize() == 1) {
+    return value.UncheckedGet<VtDoubleArray>()[0];
+  }
+  if (value.IsHolding<VtIntArray>() && value.GetArraySize() == 1) {
+    return value.UncheckedGet<VtIntArray>()[0];
+  }
+  return std::nullopt;
+}
+
+std::optional<bool> ConstantBool(const VtValue &value)
+{
+  if (value.IsHolding<bool>()) {
+    return value.UncheckedGet<bool>();
+  }
+  if (value.IsHolding<VtBoolArray>() && value.GetArraySize() == 1) {
+    return value.UncheckedGet<VtBoolArray>()[0];
+  }
+  if (const std::optional<double> number = ConstantNumber(value)) {
+    return *number != 0.0;
+  }
+  return std::nullopt;
+}
+
+HdCyclesObjectSettings ReadObjectSettings(const HdPrimvarsSchema &primvars)
+{
+  struct VisibilityPrimvar {
+    TfToken name;
+    uint32_t bits;
+  };
+  static const VisibilityPrimvar visibilityPrimvars[] = {
+      {TfToken("cycles:object:visibility:camera", TfToken::Immortal), PATH_RAY_VISIBILITY_CAMERA},
+      {TfToken("cycles:object:visibility:shadow", TfToken::Immortal), PATH_RAY_VISIBILITY_SHADOW},
+      {TfToken("cycles:object:visibility:diffuse", TfToken::Immortal),
+       PATH_RAY_VISIBILITY_DIFFUSE},
+      {TfToken("cycles:object:visibility:glossy", TfToken::Immortal), PATH_RAY_VISIBILITY_GLOSSY},
+      {TfToken("cycles:object:visibility:transmission", TfToken::Immortal),
+       PATH_RAY_VISIBILITY_TRANSMIT},
+      {TfToken("cycles:object:visibility:scatter", TfToken::Immortal),
+       PATH_RAY_VISIBILITY_VOLUME_SCATTER},
+  };
+  static const TfToken useHoldout("cycles:object:use_holdout", TfToken::Immortal);
+  static const TfToken isShadowCatcher("cycles:object:is_shadow_catcher", TfToken::Immortal);
+  static const TfToken isCausticsCaster("cycles:object:is_caustics_caster", TfToken::Immortal);
+  static const TfToken isCausticsReceiver("cycles:object:is_caustics_receiver", TfToken::Immortal);
+  static const TfToken shadingOffset("cycles:object:shadow_terminator_shading_offset",
+                                     TfToken::Immortal);
+  static const TfToken geometryOffset("cycles:object:shadow_terminator_geometry_offset",
+                                      TfToken::Immortal);
+  static const TfToken useMotionBlur("cycles:geometry:use_motion_blur", TfToken::Immortal);
+
+  HdCyclesObjectSettings settings;
+  if (!primvars) {
+    return settings;
+  }
+
+  for (const VisibilityPrimvar &primvar : visibilityPrimvars) {
+    if (ConstantBool(ReadPrimvar(primvars, primvar.name)) == false) {
+      settings.visibility &= ~primvar.bits;
+    }
+  }
+
+  settings.useHoldout = ConstantBool(ReadPrimvar(primvars, useHoldout));
+  settings.isShadowCatcher = ConstantBool(ReadPrimvar(primvars, isShadowCatcher));
+  settings.isCausticsCaster = ConstantBool(ReadPrimvar(primvars, isCausticsCaster));
+  settings.isCausticsReceiver = ConstantBool(ReadPrimvar(primvars, isCausticsReceiver));
+
+  if (const std::optional<double> offset = ConstantNumber(ReadPrimvar(primvars, shadingOffset))) {
+    settings.shadowTerminatorShadingOffset = static_cast<float>(*offset);
+  }
+  if (const std::optional<double> offset = ConstantNumber(ReadPrimvar(primvars, geometryOffset))) {
+    settings.shadowTerminatorGeometryOffset = static_cast<float>(*offset);
+  }
+
+  settings.useMotionBlur = ConstantBool(ReadPrimvar(primvars, useMotionBlur)).value_or(true);
+  return settings;
+}
+
 void ApplyPrimvars(AttributeSet &attributes,
                    const ustring &name,
                    VtValue value,

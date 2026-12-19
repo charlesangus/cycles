@@ -34,9 +34,12 @@ const std::string kLightgroupPrefix = "cycles:lightgroup:";
 const std::string kPrimvarsPrefix = "primvars:";
 
 /* combined, depth, normal and object_id are the standard color, depth, normal and primId AOVs.
- * Of the passes not offered, Hydra syncs no data for motion, material_id and shadow_catcher, the
- * denoising, sample-count and volume-guiding passes are Cycles' own, and cryptomatte needs a
- * manifest. */
+ * Of the passes not offered, Hydra syncs no data for motion and material_id, the denoising,
+ * sample-count and volume-guiding passes are Cycles' own, and cryptomatte needs a manifest. The
+ * film adds the shadow catcher's sample count itself whenever shadow_catcher is requested.
+ * shadow_catcher_matte is not offered: the film adds it once the scene has a catcher and then
+ * reads it for the color AOV, and a requested one would replace the color AOV with an unwritten
+ * pass in a scene without a catcher. */
 const std::pair<const char *, PassType> kCyclesPasses[] = {
     {"emission", PASS_EMISSION},
     {"background", PASS_BACKGROUND},
@@ -60,6 +63,7 @@ const std::pair<const char *, PassType> kCyclesPasses[] = {
     {"roughness", PASS_ROUGHNESS},
     {"uv", PASS_UV},
     {"mist", PASS_MIST},
+    {"shadow_catcher", PASS_SHADOW_CATCHER},
 };
 
 bool StartsWith(const std::string &name, const std::string &prefix)

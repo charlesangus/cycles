@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/util.h"
 #include "kernel/types.h"
 #include "util/param.h"
 
@@ -75,11 +76,15 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
 
   void PopulateLightgroup(const PXR_NS::HdContainerDataSourceHandle &primDs);
 
+  /* The prim's visibility and object settings onto one of its instances. */
+  void ApplyObjectSettings(CCL_NS::Object *instance) const;
+
   const HdCyclesSession *_session = nullptr;
   PXR_NS::GfMatrix4d _geomTransform;
   /* The transform at evenly spaced times over the shutter, empty when it does not move. */
   std::vector<PXR_NS::GfMatrix4d> _geomMotion;
   CCL_NS::ustring _lightgroup;
+  HdCyclesObjectSettings _objectSettings;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

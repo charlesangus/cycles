@@ -234,6 +234,26 @@ void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
       lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
     }
 
+    /* The same lookup order as the light group: the input, the bare name, then the primvar. */
+    static const TfToken useCausticsToken("cycles:light:use_caustics", TfToken::Immortal);
+    static const TfToken useCausticsInputToken("inputs:cycles:light:use_caustics",
+                                               TfToken::Immortal);
+    std::optional<bool> useCaustics;
+    for (const TfToken &name : {useCausticsInputToken, useCausticsToken}) {
+      if (auto ds = HdSampledDataSource::Cast(lightDs ? lightDs->Get(name) : nullptr)) {
+        useCaustics = ConstantBool(ds->GetValue(0.0f));
+      }
+      if (useCaustics) {
+        break;
+      }
+    }
+    if (!useCaustics) {
+      useCaustics = ConstantBool(
+          ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs), useCausticsToken));
+    }
+    _light->set_use_caustics(useCaustics.value_or(
+        *static_cast<const bool *>(_light->get_use_caustics_socket()->default_value)));
+
     PopulateShaderGraph(lightDs);
   }
   // Need to update shader graph when transform changes in case transform was baked into it

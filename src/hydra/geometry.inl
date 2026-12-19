@@ -47,7 +47,7 @@ HdDirtyBits HdCyclesGeometry<Base, CyclesBase>::GetInitialDirtyBitsMask() const
 {
   return HdChangeTracker::DirtyPrimID | HdChangeTracker::DirtyTransform |
          HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
-         HdChangeTracker::DirtyInstancer;
+         HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyPrimvar;
 }
 
 template<typename Base, typename CyclesBase>
@@ -84,6 +84,22 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   const SdfPath &id = Base::GetId();
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
+
+  const bool primvarsDirty = *dirtyBits & HdChangeTracker::DirtyPrimvar;
+  if (primvarsDirty) {
+    const HdCyclesObjectSettings settings = ReadObjectSettings(
+        HdPrimvarsSchema::GetFromParent(primDs));
+    if (settings.useMotionBlur != _objectSettings.useMotionBlur) {
+      *dirtyBits |= HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyPoints;
+    }
+    _objectSettings = settings;
+  }
+  /* A closed shutter samples no transform or point motion, so the geometry is left without
+   * motion steps and its instances without motion. */
+  if (!_objectSettings.useMotionBlur) {
+    _shutterOpen = 0.0f;
+    _shutterClose = 0.0f;
+  }
 
   if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
     SdfPath materialId;
@@ -186,13 +202,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
-  if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id)) {
+  if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id) || primvarsDirty) {
     for (Object *instance : _instances) {
-      instance->set_visibility(Base::IsVisible() ? ~0 : 0);
+      ApplyObjectSettings(instance);
     }
   }
 
-  if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
+  if (primvarsDirty) {
     PopulateLightgroup(primDs);
   }
 
@@ -256,6 +272,34 @@ void HdCyclesGeometry<Base, CyclesBase>::PopulateLightgroup(
   }
 }
 
+namespace {
+
+template<typename T> T SocketDefault(const SocketType *socket)
+{
+  return *static_cast<const T *>(socket->default_value);
+}
+
+}  // namespace
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::ApplyObjectSettings(Object *instance) const
+{
+  const HdCyclesObjectSettings &settings = _objectSettings;
+  instance->set_visibility(Base::IsVisible() ? settings.visibility : 0);
+  instance->set_use_holdout(
+      settings.useHoldout.value_or(SocketDefault<bool>(instance->get_use_holdout_socket())));
+  instance->set_is_shadow_catcher(settings.isShadowCatcher.value_or(
+      SocketDefault<bool>(instance->get_is_shadow_catcher_socket())));
+  instance->set_is_caustics_caster(settings.isCausticsCaster.value_or(
+      SocketDefault<bool>(instance->get_is_caustics_caster_socket())));
+  instance->set_is_caustics_receiver(settings.isCausticsReceiver.value_or(
+      SocketDefault<bool>(instance->get_is_caustics_receiver_socket())));
+  instance->set_shadow_terminator_shading_offset(settings.shadowTerminatorShadingOffset.value_or(
+      SocketDefault<float>(instance->get_shadow_terminator_shading_offset_socket())));
+  instance->set_shadow_terminator_geometry_offset(settings.shadowTerminatorGeometryOffset.value_or(
+      SocketDefault<float>(instance->get_shadow_terminator_geometry_offset_socket())));
+}
+
 template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
 {
@@ -308,6 +352,7 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
 
   instance->set_color(make_float3(0.8f, 0.8f, 0.8f));
   instance->set_lightgroup(_lightgroup);
+  ApplyObjectSettings(instance);
   instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));
 }
 

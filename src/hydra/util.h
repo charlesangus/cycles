@@ -6,8 +6,11 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "kernel/types.h"
 #include "scene/attribute.h"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include <pxr/base/vt/types.h>
@@ -105,6 +108,34 @@ PXR_NS::TfToken ReadPrimvarRole(const PXR_NS::HdPrimvarsSchema &primvars,
 /* Enumerate primvar names whose interpolation matches. */
 PXR_NS::TfTokenVector PrimvarNamesAtInterpolation(const PXR_NS::HdPrimvarsSchema &primvars,
                                                   PXR_NS::HdInterpolation interpolation);
+
+/* A number, or a one-element array of one, as a constant primvar may be authored. */
+std::optional<double> ConstantNumber(const PXR_NS::VtValue &value);
+
+/* A bool, or a one-element array of one. A number counts as a bool, nonzero being true, because
+ * authoring tools may write a bool primvar as an int or a float. */
+std::optional<bool> ConstantBool(const PXR_NS::VtValue &value);
+
+/* The object settings a prim carries as constant primvars: `cycles:object:<socket>` for the
+ * Object sockets, `cycles:object:visibility:<ray type>` for its ray visibility and
+ * `cycles:geometry:use_motion_blur` for its blur. An unauthored socket is empty, for the caller
+ * to leave at the Cycles default. */
+struct HdCyclesObjectSettings {
+  /* The Object::visibility bits the prim keeps when it is visible. Bits above
+   * PATH_RAY_VISIBILITY_ALL are not set: Cycles shifts a shadow catcher's bits up into them, and
+   * any other object with them set would also show in the shadow catcher's catcher-only path. */
+  uint32_t visibility = CCL_NS::PATH_RAY_VISIBILITY_ALL;
+  std::optional<bool> useHoldout;
+  std::optional<bool> isShadowCatcher;
+  std::optional<bool> isCausticsCaster;
+  std::optional<bool> isCausticsReceiver;
+  std::optional<float> shadowTerminatorShadingOffset;
+  std::optional<float> shadowTerminatorGeometryOffset;
+  /* False drops both the deformation and the transform motion of the prim. */
+  bool useMotionBlur = true;
+};
+
+HdCyclesObjectSettings ReadObjectSettings(const PXR_NS::HdPrimvarsSchema &primvars);
 
 /* Convert a Hydra primvar value to a Cycles attribute. */
 void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
