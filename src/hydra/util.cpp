@@ -346,15 +346,8 @@ void ApplyPrimvars(AttributeSet &attributes,
       }
       else {
         attrType = CCL_NS::TypeVector;
-        size = valueData.size() * sizeof(float3);
-        // The Cycles "float3" data type is padded to "float4", so need to convert the array
-        VtArray<float3> valueConverted;
-        valueConverted.reserve(valueData.size());
-        for (const GfVec3f &vec : valueData) {
-          valueConverted.push_back(make_float3(vec[0], vec[1], vec[2]));
-        }
-        data = valueConverted.data();
-        value = std::move(valueConverted);
+        size = valueData.size() * sizeof(packed_float3);
+        static_assert(sizeof(GfVec3f) == sizeof(packed_float3));
       }
       break;
     }
@@ -371,7 +364,15 @@ void ApplyPrimvars(AttributeSet &attributes,
   Attribute *const attr = attributes.add(name, attrType, elem);
   attr->std = std;
 
-  assert(size == attr->data_sizeof() * attr->size);
+  if (size != attr->data_sizeof() * attr->size) {
+    TF_WARN("Primvar '%s' has %zu elements, but the attribute expects %zu; ignoring it",
+            name.c_str(),
+            size / attr->data_sizeof(),
+            static_cast<size_t>(attr->size));
+    attributes.remove(attr);
+    return;
+  }
+
   std::memcpy(attr->data_for_write(), data, size);
 }
 
