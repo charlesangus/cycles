@@ -19,6 +19,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -94,6 +95,27 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   ~HdCyclesSession() override;
 
   void UpdateScene();
+
+  /* The light linking categories of the prims in the scene, from which UpdateScene() gives every
+   * object its light and shadow sets: a set stands for a combination of categories, so it takes
+   * all the prims to choose them. The caller holds the scene lock. */
+
+  /* The categories a light illuminates and casts shadows from, empty for all geometry. */
+  void SetLightLinks(const PXR_NS::SdfPath &light,
+                     CCL_NS::Object *object,
+                     const PXR_NS::TfToken &lightLink,
+                     const PXR_NS::TfToken &shadowLink);
+
+  void RemoveLightLinks(const PXR_NS::SdfPath &light);
+
+  /* The categories all the instances of a geometry are in, and those each is in besides, empty
+   * when there are none. `instances` is read at every update until the geometry is removed. */
+  void SetGeometryCategories(const PXR_NS::SdfPath &geometry,
+                             const std::vector<CCL_NS::Object *> &instances,
+                             PXR_NS::TfTokenVector categories,
+                             std::vector<PXR_NS::TfTokenVector> instanceCategories);
+
+  void RemoveGeometryCategories(const PXR_NS::SdfPath &geometry);
 
   /* An explicit background transparency, which wins over the default UpdateScene() picks from
    * the lights; nullopt goes back to that default. The caller holds the scene lock. */
@@ -323,6 +345,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   unsigned int lightLevelsVersion = 0;
 
  private:
+  void UpdateLightLinking();
+
   const bool _ownCyclesSession;
   double _stageMetersPerUnit = 0.01;
   mutable CCL_NS::thread_mutex _aovMutex;
@@ -366,6 +390,27 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::vector<std::string> _fieldLoadFailuresRecovered;
   std::string _testFieldLoadFailures;
   int _testFieldLoadsFailed = 0;
+
+  struct LightLinks {
+    CCL_NS::Object *object = nullptr;
+    PXR_NS::TfToken lightLink;
+    PXR_NS::TfToken shadowLink;
+  };
+  struct GeometryCategories {
+    const std::vector<CCL_NS::Object *> *instances = nullptr;
+    size_t numInstances = 0;
+    PXR_NS::TfTokenVector categories;
+    std::vector<PXR_NS::TfTokenVector> instanceCategories;
+  };
+  std::map<PXR_NS::SdfPath, LightLinks> _lightLinks;
+  std::unordered_map<PXR_NS::SdfPath, GeometryCategories, PXR_NS::SdfPath::Hash>
+      _geometryCategories;
+  bool _lightLinkingChanged = false;
+  /* Whether objects may hold sets other than the defaults. */
+  bool _lightLinkingApplied = false;
+  /* The number of combinations last warned about, 0 when they fit. */
+  size_t _lightLinkOverflow = 0;
+  size_t _shadowLinkOverflow = 0;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

@@ -20,6 +20,7 @@
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/visibilitySchema.h>
 #include <pxr/imaging/hd/xformSchema.h>
 #include <pxr/usd/sdf/assetPath.h>
@@ -234,6 +235,23 @@ void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
       lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
     }
 
+    const TfToken lightLink = GetTypedValue<TfToken>(lightDs, HdTokens->lightLink);
+    const TfToken shadowLink = GetTypedValue<TfToken>(lightDs, HdTokens->shadowLink);
+    if (_lightType == HdPrimTypeTokens->domeLight) {
+      /* Rays that reach the background see it whatever the light's sets, so with sets a dome
+       * would lose only the part of its light that is sampled directly. */
+      const bool linked = !lightLink.IsEmpty() || !shadowLink.IsEmpty();
+      if (linked && !_warnedDomeLinks) {
+        TF_WARN("Ignoring the light and shadow links of %s: Cycles cannot link a dome light",
+                GetId().GetText());
+      }
+      _warnedDomeLinks = linked;
+    }
+    else {
+      static_cast<HdCyclesSession *>(renderParam)
+          ->SetLightLinks(GetId(), _object, lightLink, shadowLink);
+    }
+
     PopulateShaderGraph(lightDs);
   }
   // Need to update shader graph when transform changes in case transform was baked into it
@@ -407,9 +425,10 @@ void HdCyclesLight::Finalize(HdRenderParam *renderParam)
   }
 
   const SceneLock lock(renderParam);
-  const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  session->RemoveLightLinks(GetId());
 
-  if (!keep_nodes) {
+  if (!session->keep_nodes) {
     /* The object goes first: removing it reads its light's volume state. */
     lock.scene->delete_node(_object);
     lock.scene->delete_node(_light);

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <utility>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -66,6 +67,94 @@ bool StartsWith(const std::string &name, const std::string &prefix)
 {
   return name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0;
 }
+
+/* Numbers the combinations of links that objects are in as Cycles light or shadow sets.
+ *
+ * Set 0 is for the objects that are in every link. It is what Cycles gives an object without
+ * linking, and the rays that find the lights behind shadow-linked geometry stop only at blockers
+ * in it. Every light has set 0, so a combination for which no set is left goes there as well: its
+ * objects are lit by, or shadow, the lights that should leave them out, as without linking. */
+class LinkSets {
+ public:
+  void AddLink(const TfToken &link)
+  {
+    if (!link.IsEmpty()) {
+      _links.emplace(link, int(_links.size()));
+    }
+  }
+
+  bool HasLinks() const
+  {
+    return !_links.empty();
+  }
+
+  /* The set of an object in both lists of categories, whose value Number() gives. Categories
+   * that are no light's link are ignored. */
+  const uint *AddObject(const TfTokenVector &categories, const TfTokenVector &instanceCategories)
+  {
+    std::vector<int> combination;
+    for (const TfTokenVector *const tokens : {&categories, &instanceCategories}) {
+      for (const TfToken &token : *tokens) {
+        const auto link = _links.find(token);
+        if (link != _links.end()) {
+          combination.push_back(link->second);
+        }
+      }
+    }
+    std::sort(combination.begin(), combination.end());
+    combination.erase(std::unique(combination.begin(), combination.end()), combination.end());
+
+    if (combination.size() == _links.size()) {
+      return &_everyLink;
+    }
+    return &_sets.try_emplace(std::move(combination), 0u).first->second;
+  }
+
+  /* `overflow` is the number of combinations last warned about, 0 when they fit. */
+  void Number(const char *kind, size_t &overflow)
+  {
+    uint next = 1;
+    for (auto &set : _sets) {
+      set.second = (next < LIGHT_LINK_SET_MAX) ? next++ : 0;
+    }
+
+    const size_t count = _sets.size();
+    if (count < LIGHT_LINK_SET_MAX) {
+      overflow = 0;
+    }
+    else if (count != overflow) {
+      overflow = count;
+      TF_WARN(
+          "The scene has %zu combinations of %s links and Cycles takes %d: the geometry in the "
+          "other %zu is linked to every light",
+          count,
+          kind,
+          LIGHT_LINK_SET_MAX - 1,
+          count - (LIGHT_LINK_SET_MAX - 1));
+    }
+  }
+
+  /* The sets a light with this link includes. */
+  uint64_t Membership(const TfToken &link) const
+  {
+    uint64_t membership = LIGHT_LINK_MASK_ALL;
+    if (link.IsEmpty()) {
+      return membership;
+    }
+    const int number = _links.at(link);
+    for (const auto &set : _sets) {
+      if (set.second != 0 && !std::binary_search(set.first.begin(), set.first.end(), number)) {
+        membership &= ~(uint64_t(1) << set.second);
+      }
+    }
+    return membership;
+  }
+
+ private:
+  std::unordered_map<TfToken, int, TfToken::HashFunctor> _links;
+  std::map<std::vector<int>, uint> _sets;
+  const uint _everyLink = 0;
+};
 
 unique_ptr<ShaderGraph> DefaultSurfaceGraph(const std::vector<ustring> &primvarAovs)
 {
@@ -198,6 +287,8 @@ void HdCyclesSession::UpdateScene()
 {
   Scene *const scene = session->scene.get();
 
+  UpdateLightLinking();
+
   // Update background depending on presence of a background light
   if (scene->light_manager->need_update()) {
     Light *background_light = nullptr;
@@ -241,6 +332,134 @@ void HdCyclesSession::UpdateScene()
     scene->background->set_transparent(
         _backgroundTransparent.value_or(_defaultBackgroundTransparent));
     scene->background->tag_update(scene);
+  }
+}
+
+void HdCyclesSession::SetLightLinks(const SdfPath &light,
+                                    Object *object,
+                                    const TfToken &lightLink,
+                                    const TfToken &shadowLink)
+{
+  LightLinks &links = _lightLinks[light];
+  if (links.object == object && links.lightLink == lightLink && links.shadowLink == shadowLink) {
+    return;
+  }
+
+  links = {object, lightLink, shadowLink};
+  _lightLinkingChanged = true;
+}
+
+void HdCyclesSession::RemoveLightLinks(const SdfPath &light)
+{
+  if (_lightLinks.erase(light)) {
+    _lightLinkingChanged = true;
+  }
+}
+
+void HdCyclesSession::SetGeometryCategories(const SdfPath &geometry,
+                                            const std::vector<Object *> &instances,
+                                            TfTokenVector categories,
+                                            std::vector<TfTokenVector> instanceCategories)
+{
+  GeometryCategories &entry = _geometryCategories[geometry];
+  if (entry.instances == &instances && entry.numInstances == instances.size() &&
+      entry.categories == categories && entry.instanceCategories == instanceCategories)
+  {
+    return;
+  }
+
+  entry = {&instances, instances.size(), std::move(categories), std::move(instanceCategories)};
+  _lightLinkingChanged = true;
+}
+
+void HdCyclesSession::RemoveGeometryCategories(const SdfPath &geometry)
+{
+  if (_geometryCategories.erase(geometry)) {
+    _lightLinkingChanged = true;
+  }
+}
+
+void HdCyclesSession::UpdateLightLinking()
+{
+  if (!_lightLinkingChanged) {
+    return;
+  }
+  _lightLinkingChanged = false;
+
+  /* Lights are visited in path order, which makes the sets independent of the order they synced
+   * in. */
+  LinkSets lightSets;
+  LinkSets shadowSets;
+  for (const auto &light : _lightLinks) {
+    lightSets.AddLink(light.second.lightLink);
+    shadowSets.AddLink(light.second.shadowLink);
+  }
+
+  const bool haveLinks = lightSets.HasLinks() || shadowSets.HasLinks();
+  if (!haveLinks && !_lightLinkingApplied) {
+    return;
+  }
+  _lightLinkingApplied = haveLinks;
+
+  struct ObjectSets {
+    Object *object;
+    const uint *lightSet;
+    const uint *shadowSet;
+  };
+  std::vector<ObjectSets> objects;
+
+  for (const auto &geometry : _geometryCategories) {
+    const GeometryCategories &entry = geometry.second;
+    const uint *const lightSet = lightSets.AddObject(entry.categories, {});
+    const uint *const shadowSet = shadowSets.AddObject(entry.categories, {});
+
+    for (size_t i = 0; i < entry.instances->size(); ++i) {
+      ObjectSets sets = {(*entry.instances)[i], lightSet, shadowSet};
+      if (i < entry.instanceCategories.size() && !entry.instanceCategories[i].empty()) {
+        sets.lightSet = lightSets.AddObject(entry.categories, entry.instanceCategories[i]);
+        sets.shadowSet = shadowSets.AddObject(entry.categories, entry.instanceCategories[i]);
+      }
+      objects.push_back(sets);
+    }
+  }
+
+  lightSets.Number("light", _lightLinkOverflow);
+  shadowSets.Number("shadow", _shadowLinkOverflow);
+
+  Scene *const scene = session->scene.get();
+  bool modified = false;
+
+  for (const ObjectSets &sets : objects) {
+    Object *const object = sets.object;
+    if (object->get_receiver_light_set() == *sets.lightSet &&
+        object->get_blocker_shadow_set() == *sets.shadowSet)
+    {
+      continue;
+    }
+    object->set_receiver_light_set(*sets.lightSet);
+    object->set_blocker_shadow_set(*sets.shadowSet);
+    object->tag_update(scene);
+    modified = true;
+  }
+
+  for (const auto &light : _lightLinks) {
+    Object *const object = light.second.object;
+    const uint64_t lightMembership = lightSets.Membership(light.second.lightLink);
+    const uint64_t shadowMembership = shadowSets.Membership(light.second.shadowLink);
+    if (object->get_light_set_membership() == lightMembership &&
+        object->get_shadow_set_membership() == shadowMembership)
+    {
+      continue;
+    }
+    object->set_light_set_membership(lightMembership);
+    object->set_shadow_set_membership(shadowMembership);
+    object->tag_update(scene);
+    modified = true;
+  }
+
+  if (modified) {
+    /* The light tree has a specialized copy for each light set in use. */
+    scene->light_manager->tag_update(scene, LightManager::LIGHT_MODIFIED);
   }
 }
 

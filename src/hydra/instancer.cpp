@@ -9,12 +9,16 @@
 #include <pxr/base/gf/quatd.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/quath.h>
+#include <pxr/imaging/hd/categoriesSchema.h>
+#include <pxr/imaging/hd/instanceCategoriesSchema.h>
 #include <pxr/imaging/hd/instancedBySchema.h>
 #include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/primvarSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/xformSchema.h>
+
+#include <algorithm>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -144,6 +148,21 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
   /* Recurse into the parent instancer. */
   VtMatrix4dArray resultTransforms;
 
+  if (HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim)) {
+    /* This level's transform applies first, then each parent instance's. */
+    for (const GfMatrix4d &parentTransform : parentInstancer->ComputeInstanceTransforms(id)) {
+      for (const GfMatrix4d &localTransform : transforms) {
+        resultTransforms.push_back(localTransform * parentTransform);
+      }
+    }
+    return resultTransforms;
+  }
+
+  return transforms;
+}
+
+HdCyclesInstancer *HdCyclesInstancer::GetParentInstancer(const HdSceneIndexPrim &prim) const
+{
   HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
   SdfPath parentId;
   if (auto pathsDs = instancedBy.GetPaths()) {
@@ -155,22 +174,88 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
   if (parentId.IsEmpty()) {
     parentId = GetParentId();
   }
+  if (parentId.IsEmpty()) {
+    return nullptr;
+  }
 
-  if (!parentId.IsEmpty()) {
-    auto *const parentInstancer = static_cast<HdCyclesInstancer *>(
-        sceneDelegate->GetRenderIndex().GetInstancer(parentId));
-    if (parentInstancer) {
-      /* This level's transform applies first, then each parent instance's. */
-      for (const GfMatrix4d &parentTransform : parentInstancer->ComputeInstanceTransforms(id)) {
-        for (const GfMatrix4d &localTransform : transforms) {
-          resultTransforms.push_back(localTransform * parentTransform);
-        }
+  return static_cast<HdCyclesInstancer *>(GetDelegate()->GetRenderIndex().GetInstancer(parentId));
+}
+
+std::vector<TfTokenVector> HdCyclesInstancer::ComputeInstanceCategories(
+    const SdfPath &prototypeId) const
+{
+  const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
+  HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim);
+
+  std::vector<TfTokenVector> parentCategories;
+  if (parentInstancer) {
+    parentCategories = parentInstancer->ComputeInstanceCategories(GetId());
+  }
+
+  HdVectorDataSourceHandle categoriesDs;
+  if (HdInstanceCategoriesSchema schema = HdInstanceCategoriesSchema::GetFromParent(
+          prim.dataSource))
+  {
+    categoriesDs = schema.GetCategoriesValues();
+  }
+  if (!categoriesDs && parentCategories.empty()) {
+    return {};
+  }
+
+  HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
+  const VtIntArray instanceIndices = topology ?
+                                         topology.ComputeInstanceIndicesForProto(prototypeId) :
+                                         VtIntArray();
+
+  std::vector<TfTokenVector> categories(instanceIndices.size());
+  bool haveCategories = false;
+  if (categoriesDs) {
+    const size_t numElements = categoriesDs->GetNumElements();
+    for (size_t i = 0; i < instanceIndices.size(); ++i) {
+      const int index = instanceIndices[i];
+      if (index < 0 || size_t(index) >= numElements) {
+        continue;
       }
-      return resultTransforms;
+      HdCategoriesSchema schema(
+          HdContainerDataSource::Cast(categoriesDs->GetElement(size_t(index))));
+      const VtArray<TfToken> names = schema.GetIncludedCategoryNames();
+      categories[i].assign(names.begin(), names.end());
+      haveCategories |= !names.empty();
     }
   }
 
-  return transforms;
+  if (parentCategories.empty()) {
+    if (!haveCategories) {
+      return {};
+    }
+    if (!parentInstancer) {
+      return categories;
+    }
+    parentCategories.resize(parentInstancer->ComputeInstanceTransforms(GetId()).size());
+  }
+
+  std::vector<TfTokenVector> resultCategories;
+  resultCategories.reserve(parentCategories.size() * categories.size());
+  for (const TfTokenVector &parent : parentCategories) {
+    for (const TfTokenVector &local : categories) {
+      TfTokenVector &result = resultCategories.emplace_back(local);
+      result.insert(result.end(), parent.begin(), parent.end());
+    }
+  }
+  return resultCategories;
+}
+
+void HdCyclesInstancer::AppendCategories(TfTokenVector &categories) const
+{
+  const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
+
+  const VtArray<TfToken> names =
+      HdCategoriesSchema::GetFromParent(prim.dataSource).GetIncludedCategoryNames();
+  categories.insert(categories.end(), names.begin(), names.end());
+
+  if (const HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim)) {
+    parentInstancer->AppendCategories(categories);
+  }
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

@@ -14,6 +14,7 @@
 #include "scene/shader.h"
 #include "util/hash.h"
 
+#include <pxr/imaging/hd/categoriesSchema.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
@@ -23,6 +24,7 @@
 #include <pxr/imaging/hd/xformSchema.h>
 
 #include <type_traits>
+#include <utility>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -47,7 +49,7 @@ HdDirtyBits HdCyclesGeometry<Base, CyclesBase>::GetInitialDirtyBitsMask() const
 {
   return HdChangeTracker::DirtyPrimID | HdChangeTracker::DirtyTransform |
          HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
-         HdChangeTracker::DirtyInstancer;
+         HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyCategories;
 }
 
 template<typename Base, typename CyclesBase>
@@ -75,15 +77,34 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), Base::GetInstancerId());
   Base::_UpdateVisibility(sceneDelegate, dirtyBits);
 
-  const SceneLock lock(renderParam);
-
-  const auto *const session = static_cast<const HdCyclesSession *>(renderParam);
-  _shutterOpen = session->GetMotionShutterOpen();
-  _shutterClose = session->GetMotionShutterClose();
-
   const SdfPath &id = Base::GetId();
   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
   const HdContainerDataSourceHandle &primDs = prim.dataSource;
+
+  /* An instancer's categories have no bit of their own: they make its prims' instancer dirty.
+   * Evaluating links takes time, so it is done before the lock holds back the other prims. */
+  const bool categoriesDirty = (*dirtyBits & HdChangeTracker::DirtyCategories) ||
+                               HdChangeTracker::IsInstancerDirty(*dirtyBits, id);
+  TfTokenVector categories;
+  std::vector<TfTokenVector> instanceCategories;
+  if (categoriesDirty) {
+    const VtArray<TfToken> names =
+        HdCategoriesSchema::GetFromParent(primDs).GetIncludedCategoryNames();
+    categories.assign(names.begin(), names.end());
+
+    if (const auto *const instancer = static_cast<const HdCyclesInstancer *>(
+            sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId())))
+    {
+      instancer->AppendCategories(categories);
+      instanceCategories = instancer->ComputeInstanceCategories(id);
+    }
+  }
+
+  const SceneLock lock(renderParam);
+
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  _shutterOpen = session->GetMotionShutterOpen();
+  _shutterClose = session->GetMotionShutterClose();
 
   if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
     SdfPath materialId;
@@ -185,6 +206,11 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  if (categoriesDirty) {
+    session->SetGeometryCategories(
+        id, _instances, std::move(categories), std::move(instanceCategories));
+  }
+
   if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id)) {
     for (Object *instance : _instances) {
       instance->set_visibility(Base::IsVisible() ? ~0 : 0);
@@ -263,7 +289,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
   }
 
   const SceneLock lock(renderParam);
-  const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
+  auto *const session = static_cast<HdCyclesSession *>(renderParam);
+  const bool keep_nodes = session->keep_nodes;
+
+  session->RemoveGeometryCategories(Base::GetId());
 
   /* Objects go first: removing an object reads its geometry's volume state and used shaders. */
   if (!keep_nodes) {
