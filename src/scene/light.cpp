@@ -968,21 +968,24 @@ static std::pair<int, LightTreeMeasure> light_tree_specialize_nodes_flatten(
     /* Specialize leaf node. */
     node_index = next_node_index++;
     int first_emitter = -1;
-    int num_emitters = 0;
+    int last_emitter = -1;
 
     for (int i = 0; i < node->get_leaf().num_emitters; i++) {
       const LightTreeEmitter &emitter = flatten.emitters[node->get_leaf().first_emitter_index + i];
       if (emitter.light_set_membership & light_link_mask) {
-        /* Assumes emitters are consecutive due to LighTree::sort_leaf. */
+        /* LightTree::sort_leaf can only make the emitters of some sets consecutive. The range runs
+         * from the first to the last emitter of this set, and the kernel rejects those of other
+         * sets in between with light_link_object_match. */
+        last_emitter = node->get_leaf().first_emitter_index + i;
         if (first_emitter == -1) {
-          first_emitter = node->get_leaf().first_emitter_index + i;
+          first_emitter = last_emitter;
         }
-        num_emitters++;
         new_node.measure.add(emitter.measure);
       }
     }
 
     assert(first_emitter != -1);
+    const int num_emitters = last_emitter - first_emitter + 1;
 
     /* Preserve the type of the node, so that the kernel can do proper decision when sampling
      * node with multiple distant lights in it. */
