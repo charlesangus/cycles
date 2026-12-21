@@ -185,11 +185,24 @@ std::vector<TfTokenVector> HdCyclesInstancer::ComputeInstanceCategories(
     const SdfPath &prototypeId) const
 {
   const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
-  HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim);
+  HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
+  const VtIntArray instanceIndices = topology ?
+                                         topology.ComputeInstanceIndicesForProto(prototypeId) :
+                                         VtIntArray();
 
-  std::vector<TfTokenVector> parentCategories;
-  if (parentInstancer) {
-    parentCategories = parentInstancer->ComputeInstanceCategories(GetId());
+  if (const HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim)) {
+    const std::vector<TfTokenVector> parentCategories = parentInstancer->ComputeInstanceCategories(
+        GetId());
+    if (parentCategories.empty()) {
+      return {};
+    }
+
+    std::vector<TfTokenVector> resultCategories;
+    resultCategories.reserve(parentCategories.size() * instanceIndices.size());
+    for (const TfTokenVector &parent : parentCategories) {
+      resultCategories.insert(resultCategories.end(), instanceIndices.size(), parent);
+    }
+    return resultCategories;
   }
 
   HdVectorDataSourceHandle categoriesDs;
@@ -198,64 +211,43 @@ std::vector<TfTokenVector> HdCyclesInstancer::ComputeInstanceCategories(
   {
     categoriesDs = schema.GetCategoriesValues();
   }
-  if (!categoriesDs && parentCategories.empty()) {
+  if (!categoriesDs) {
     return {};
   }
 
-  HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
-  const VtIntArray instanceIndices = topology ?
-                                         topology.ComputeInstanceIndicesForProto(prototypeId) :
-                                         VtIntArray();
-
   std::vector<TfTokenVector> categories(instanceIndices.size());
   bool haveCategories = false;
-  if (categoriesDs) {
-    const size_t numElements = categoriesDs->GetNumElements();
-    for (size_t i = 0; i < instanceIndices.size(); ++i) {
-      const int index = instanceIndices[i];
-      if (index < 0 || size_t(index) >= numElements) {
-        continue;
-      }
-      HdCategoriesSchema schema(
-          HdContainerDataSource::Cast(categoriesDs->GetElement(size_t(index))));
-      const VtArray<TfToken> names = schema.GetIncludedCategoryNames();
-      categories[i].assign(names.begin(), names.end());
-      haveCategories |= !names.empty();
+  const size_t numElements = categoriesDs->GetNumElements();
+  for (size_t i = 0; i < instanceIndices.size(); ++i) {
+    const int index = instanceIndices[i];
+    if (index < 0 || size_t(index) >= numElements) {
+      continue;
     }
+    HdCategoriesSchema schema(
+        HdContainerDataSource::Cast(categoriesDs->GetElement(size_t(index))));
+    const VtArray<TfToken> names = schema.GetIncludedCategoryNames();
+    categories[i].assign(names.begin(), names.end());
+    haveCategories |= !names.empty();
   }
 
-  if (parentCategories.empty()) {
-    if (!haveCategories) {
-      return {};
-    }
-    if (!parentInstancer) {
-      return categories;
-    }
-    parentCategories.resize(parentInstancer->ComputeInstanceTransforms(GetId()).size());
+  if (!haveCategories) {
+    return {};
   }
-
-  std::vector<TfTokenVector> resultCategories;
-  resultCategories.reserve(parentCategories.size() * categories.size());
-  for (const TfTokenVector &parent : parentCategories) {
-    for (const TfTokenVector &local : categories) {
-      TfTokenVector &result = resultCategories.emplace_back(local);
-      result.insert(result.end(), parent.begin(), parent.end());
-    }
-  }
-  return resultCategories;
+  return categories;
 }
 
 void HdCyclesInstancer::AppendCategories(TfTokenVector &categories) const
 {
   const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
 
+  if (const HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim)) {
+    parentInstancer->AppendCategories(categories);
+    return;
+  }
+
   const VtArray<TfToken> names =
       HdCategoriesSchema::GetFromParent(prim.dataSource).GetIncludedCategoryNames();
   categories.insert(categories.end(), names.begin(), names.end());
-
-  if (const HdCyclesInstancer *const parentInstancer = GetParentInstancer(prim)) {
-    parentInstancer->AppendCategories(categories);
-  }
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE
