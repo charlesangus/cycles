@@ -47,6 +47,7 @@ class HdCyclesLight final : public PXR_NS::HdLight {
   CCL_NS::Object *_object = nullptr;
   CCL_NS::Light *_light = nullptr;
   PXR_NS::TfToken _lightType;
+  bool _warnedDomeLinks = false;
   /* The dome strength lives in its background shader; the light itself keeps unit strength. */
   CCL_NS::float3 _domeStrength = CCL_NS::make_float3(1.0f);
 };

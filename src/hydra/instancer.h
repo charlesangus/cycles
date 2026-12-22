@@ -12,6 +12,9 @@
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/vt/array.h>
 #include <pxr/imaging/hd/instancer.h>
+#include <pxr/imaging/hd/sceneIndex.h>
+
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
@@ -26,7 +29,22 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
 
   PXR_NS::VtMatrix4dArray ComputeInstanceTransforms(const PXR_NS::SdfPath &prototypeId);
 
+  /* The light linking categories of each instance ComputeInstanceTransforms() returns, in its
+   * order: those of the outermost native instance it is in. Empty when none has any, and under an
+   * outermost point instancer, whose categories AppendCategories() gives.
+   *
+   * An instancer inside a prototype has a path no link can name, which "everything except the
+   * outer instance" matches, so its own categories would light what the link excludes. */
+  std::vector<PXR_NS::TfTokenVector> ComputeInstanceCategories(
+      const PXR_NS::SdfPath &prototypeId) const;
+
+  /* Appends the categories all the instances are in: those of the outermost instancer, which has
+   * some when it is a point instancer. */
+  void AppendCategories(PXR_NS::TfTokenVector &categories) const;
+
  private:
+  HdCyclesInstancer *GetParentInstancer(const PXR_NS::HdSceneIndexPrim &prim) const;
+
   void SyncPrimvars();
 
   PXR_NS::VtVec3fArray _translate;
