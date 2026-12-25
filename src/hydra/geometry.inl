@@ -140,7 +140,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
   if (HdChangeTracker::IsPrimIdDirty(*dirtyBits, id)) {
     // This needs to be corrected in the AOV
-    _instances[0]->set_pass_id(Base::GetPrimId() + 1);
+    for (Object *instance : _instances) {
+      instance->set_pass_id(Base::GetPrimId() + 1);
+    }
   }
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
@@ -160,19 +162,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     auto *const instancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId()));
 
-    // Make sure the first object attribute is the instanceId
-    assert(_instances[0]->attributes.size() >= 1 &&
-           _instances[0]->attributes.front().name() == HdAovTokens->instanceId.GetString());
-
     VtMatrix4dArray transforms;
     if (instancer) {
       transforms = instancer->ComputeInstanceTransforms(id);
-      _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(), +0.0f);
     }
     else {
       // Default to a single instance with an identity transform
       transforms.push_back(GfMatrix4d(1.0));
-      _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(), -1.0f);
     }
 
     const size_t oldSize = _instances.size();
@@ -192,6 +188,12 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     const float metersPerUnit = session->GetStageMetersPerUnit();
     const Transform scale = transform_scale(make_float3(metersPerUnit));
     for (size_t i = 0; i < transforms.size(); ++i) {
+      // Make sure the first object attribute is the instanceId
+      assert(_instances[i]->attributes.size() >= 1 &&
+             _instances[i]->attributes.front().name() == HdAovTokens->instanceId.GetString());
+      _instances[i]->attributes.front() = ParamValue(
+          HdAovTokens->instanceId.GetString(), instancer ? static_cast<float>(i) : -1.0f);
+
       _instances[i]->set_tfm(scale * convert_transform(_geomTransform * transforms[i]));
 
       array<Transform> motion(_geomMotion.size());
@@ -282,6 +284,15 @@ template<typename T> T SocketDefault(const SocketType *socket)
 }  // namespace
 
 template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::SetDisplayColor(const float3 &color)
+{
+  _displayColor = color;
+  for (Object *instance : _instances) {
+    instance->set_color(color);
+  }
+}
+
+template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::ApplyObjectSettings(Object *instance) const
 {
   const HdCyclesObjectSettings &settings = _objectSettings;
@@ -350,7 +361,9 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
   instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(),
                                     _instances.size() == 1 ? -1.0f : static_cast<float>(index));
 
-  instance->set_color(make_float3(0.8f, 0.8f, 0.8f));
+  /* Instances recreated after the instancer dropped them all get no dirty bits for this state. */
+  instance->set_pass_id(Base::GetPrimId() + 1);
+  instance->set_color(_displayColor);
   instance->set_lightgroup(_lightgroup);
   ApplyObjectSettings(instance);
   instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));

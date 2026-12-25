@@ -62,6 +62,9 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
   /* Whether a primvar is exported: a shader of the geometry reads it, or a requested AOV does. */
   bool NeedsPrimvar(CCL_NS::ustring name, CCL_NS::AttributeStandard std) const;
 
+  /* Sets the object color of every instance, and of instances created later. */
+  void SetDisplayColor(const CCL_NS::float3 &color);
+
   CyclesBase *_geom = nullptr;
   std::vector<CCL_NS::Object *> _instances;
 
@@ -83,6 +86,7 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
   /* The transform at evenly spaced times over the shutter, empty when it does not move. */
   std::vector<PXR_NS::GfMatrix4d> _geomMotion;
   CCL_NS::ustring _lightgroup;
+  CCL_NS::float3 _displayColor = CCL_NS::make_float3(0.8f, 0.8f, 0.8f);
   HdCyclesObjectSettings _objectSettings;
 };
 
