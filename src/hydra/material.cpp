@@ -349,6 +349,19 @@ void MoveLink(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
   }
 }
 
+/* Moves the emission of a Principled BSDF to an Emission node of its own, which the caller adds to
+ * the surface. */
+EmissionNode *SplitEmission(ShaderGraph *graph, PrincipledBsdfNode *surface)
+{
+  EmissionNode *emission = graph->create_node<EmissionNode>();
+  emission->set_color(surface->get_emission_color());
+  emission->set_strength(surface->get_emission_strength());
+  MoveLink(graph, surface->input("Emission Color"), emission->input("Color"));
+  MoveLink(graph, surface->input("Emission Strength"), emission->input("Strength"));
+  surface->set_emission_strength(0.0f);
+  return emission;
+}
+
 /* The Principled BSDF tints its transmission by its base colour, which UsdPreviewSurface keeps for
  * the diffuse lobe alone: through a black glass nothing would be seen. So the surface becomes its
  * opaque layer, mixed by its transmission weight with clear glass of the same ior, roughness and
@@ -373,17 +386,29 @@ ShaderOutput *RefractingPreviewSurface(ShaderGraph *graph, PrincipledBsdfNode *s
   graph->connect(surface->output("BSDF"), mix->input("Closure1"));
   graph->connect(glass->output("BSDF"), mix->input("Closure2"));
 
-  EmissionNode *emission = graph->create_node<EmissionNode>();
-  emission->set_color(surface->get_emission_color());
-  emission->set_strength(surface->get_emission_strength());
-  MoveLink(graph, surface->input("Emission Color"), emission->input("Color"));
-  MoveLink(graph, surface->input("Emission Strength"), emission->input("Strength"));
-  surface->set_emission_strength(0.0f);
+  EmissionNode *emission = SplitEmission(graph, surface);
 
   AddClosureNode *add = graph->create_node<AddClosureNode>();
   graph->connect(mix->output("Closure"), add->input("Closure1"));
   graph->connect(emission->output("Emission"), add->input("Closure2"));
   return add->output("Closure");
+}
+
+/* The volume output of graph alone. Without the Surface link the shader has no surface, which
+ * makes Cycles skip the volume bounds for camera rays. */
+unique_ptr<ShaderGraph> VolumeOnlyGraph(ShaderGraph *graph)
+{
+  ShaderInput *const volume = graph->output()->input("Volume");
+  unique_ptr<ShaderGraph> volumeGraph = make_unique<ShaderGraph>();
+  if (volume->link) {
+    ShaderNodeSet dependencies;
+    ShaderNodeMap nodeMap;
+    graph->find_dependencies(dependencies, volume);
+    volumeGraph->copy_nodes(dependencies, nodeMap);
+    volumeGraph->connect(nodeMap[volume->link->parent]->output(volume->link->name()),
+                         volumeGraph->output()->input("Volume"));
+  }
+  return volumeGraph;
 }
 
 /* The Shader's own settings a material's config holds, keyed "cycles:<socket>". */
@@ -420,7 +445,9 @@ HdCyclesMaterial::HdCyclesMaterial(const SdfPath &sprimId) : HdMaterial(sprimId)
 
 void HdCyclesMaterial::Reject(std::vector<std::string> &into, const std::string &message)
 {
-  TF_WARN("%s: %s", GetId().GetText(), message.c_str());
+  if (!_quietRejections) {
+    TF_WARN("%s: %s", GetId().GetText(), message.c_str());
+  }
   into.push_back(message);
 }
 
@@ -918,6 +945,15 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
   _graphRejections.clear();
   _parameterRejections.clear();
 
+  unique_ptr<ShaderGraph> graph = BuildShaderGraph(network);
+
+  UpdateVolumeShader(graph.get(), scene);
+
+  _shader->set_graph(std::move(graph));
+}
+
+unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSchema network)
+{
   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
 
   HdMaterialNodeContainerSchema nodes = network.GetNodes();
@@ -1113,9 +1149,41 @@ void HdCyclesMaterial::PopulateShaderGraph(HdMaterialNetworkSchema network, Scen
 
   HdCyclesCreateAovOutputs(graph.get(), PrimvarAovs());
 
-  UpdateVolumeShader(graph.get(), scene);
+  return graph;
+}
 
-  _shader->set_graph(std::move(graph));
+unique_ptr<ShaderGraph> HdCyclesMaterial::BuildGraph(const HdRenderIndex &renderIndex)
+{
+  const HdSceneIndexBaseRefPtr sceneIndex = renderIndex.GetTerminalSceneIndex();
+  if (!sceneIndex) {
+    return nullptr;
+  }
+
+  const HdMaterialNetworkSchema network = MaterialNetwork(sceneIndex->GetPrim(GetId()).dataSource);
+  if (!network) {
+    return nullptr;
+  }
+
+  /* The build fills the node map and rejections of the material's own graph, whose in-place
+   * parameter updates still need them. */
+  auto nodes = std::move(_nodes);
+  auto unmadeNodes = std::move(_unmadeNodes);
+  auto graphRejections = std::move(_graphRejections);
+  auto parameterRejections = std::move(_parameterRejections);
+  _nodes.clear();
+  _unmadeNodes.clear();
+  _graphRejections.clear();
+  _parameterRejections.clear();
+  _quietRejections = true;
+
+  unique_ptr<ShaderGraph> graph = BuildShaderGraph(network);
+
+  _quietRejections = false;
+  _nodes = std::move(nodes);
+  _unmadeNodes = std::move(unmadeNodes);
+  _graphRejections = std::move(graphRejections);
+  _parameterRejections = std::move(parameterRejections);
+  return graph;
 }
 
 void HdCyclesMaterial::UpdateVolumeShader(ShaderGraph *graph, Scene *scene)
@@ -1125,17 +1193,8 @@ void HdCyclesMaterial::UpdateVolumeShader(ShaderGraph *graph, Scene *scene)
     return;
   }
 
-  /* A Volume prim only uses the volume output of its material. Without the Surface link the
-   * shader has no surface, which makes Cycles skip the volume bounds for camera rays. */
-  unique_ptr<ShaderGraph> volumeGraph = make_unique<ShaderGraph>();
-  if (volume->link) {
-    ShaderNodeSet dependencies;
-    ShaderNodeMap nodeMap;
-    graph->find_dependencies(dependencies, volume);
-    volumeGraph->copy_nodes(dependencies, nodeMap);
-    volumeGraph->connect(nodeMap[volume->link->parent]->output(volume->link->name()),
-                         volumeGraph->output()->input("Volume"));
-  }
+  /* A Volume prim only uses the volume output of its material. */
+  unique_ptr<ShaderGraph> volumeGraph = VolumeOnlyGraph(graph);
 
   if (!_volumeShader) {
     _volumeShader = scene->create_node<Shader>();
@@ -1241,6 +1300,293 @@ void HdCyclesMaterial::Initialize(HdRenderParam *renderParam)
   const SceneLock lock(renderParam);
 
   _shader = lock.scene->create_node<Shader>();
+}
+
+namespace {
+
+/* Multiplies what drives a float input by factor, or by constant when factor is null. */
+void MultiplyFloat(ShaderGraph *graph, ShaderInput *input, float constant, ShaderOutput *factor)
+{
+  ShaderNode *const node = input->parent;
+  if (!factor && !input->link) {
+    node->set(input->socket_type, node->get_float(input->socket_type) * constant);
+    return;
+  }
+
+  MathNode *math = graph->create_node<MathNode>();
+  math->set_math_type(NODE_MATH_MULTIPLY);
+  math->set_value1(node->get_float(input->socket_type));
+  math->set_value2(constant);
+  MoveLink(graph, input, math->input("Value1"));
+  if (factor) {
+    graph->connect(factor, math->input("Value2"));
+  }
+  graph->connect(math->output("Value"), input);
+}
+
+/* Multiplies what drives a colour input by factor, or by constant when factor is null. */
+void MultiplyColor(ShaderGraph *graph, ShaderInput *input, float3 constant, ShaderOutput *factor)
+{
+  ShaderNode *const node = input->parent;
+  if (!factor && !input->link) {
+    node->set(input->socket_type, node->get_float3(input->socket_type) * constant);
+    return;
+  }
+
+  VectorMathNode *math = graph->create_node<VectorMathNode>();
+  math->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
+  math->set_vector1(node->get_float3(input->socket_type));
+  math->set_vector2(constant);
+  MoveLink(graph, input, math->input("Vector1"));
+  if (factor) {
+    graph->connect(factor, math->input("Vector2"));
+  }
+  graph->connect(math->output("Vector"), input);
+}
+
+class GeometryLightRewrite {
+ public:
+  GeometryLightRewrite(ShaderGraph *graph, const HdCyclesGeometryLight &light, const bool volume)
+      : _graph(graph),
+        _light(light),
+        _terminal(graph->output()->input(volume ? "Volume" : "Surface"))
+  {
+    /* The constant magnitude goes to the emission strength, which Cycles reads to decide whether
+     * the light is worth sampling; a tint of at most one carries the colour. */
+    _magnitude = reduce_max(light.scale);
+    _tint = _magnitude > 0.0f ? light.scale / _magnitude : zero_float3();
+    if (light.colorTemperature) {
+      BlackbodyNode *blackbody = graph->create_node<BlackbodyNode>();
+      blackbody->set_temperature(*light.colorTemperature);
+      VectorMathNode *tint = graph->create_node<VectorMathNode>();
+      tint->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
+      tint->set_vector2(_tint);
+      graph->connect(blackbody->output("Color"), tint->input("Vector1"));
+      _tintOutput = tint->output("Vector");
+    }
+  }
+
+  void Rewrite()
+  {
+    std::vector<EmissionNode *> emissions;
+    std::vector<PrincipledVolumeNode *> volumes;
+    std::vector<PrincipledBsdfNode *> surfaces;
+    if (_terminal->link) {
+      ShaderNodeSet dependencies;
+      _graph->find_dependencies(dependencies, _terminal);
+      for (ShaderNode *node : dependencies) {
+        if (node->type == EmissionNode::get_node_type()) {
+          emissions.push_back(static_cast<EmissionNode *>(node));
+        }
+        else if (node->type == PrincipledVolumeNode::get_node_type()) {
+          volumes.push_back(static_cast<PrincipledVolumeNode *>(node));
+        }
+        else if (node->type == PrincipledBsdfNode::get_node_type()) {
+          surfaces.push_back(static_cast<PrincipledBsdfNode *>(node));
+        }
+      }
+    }
+
+    /* The emission of a Principled BSDF is not a closure of its own, so it is split off where
+     * a closure mix can reach it. Coat and alpha no longer dim it. */
+    for (PrincipledBsdfNode *surface : surfaces) {
+      ShaderInput *const strength = surface->input("Emission Strength");
+      ShaderInput *const color = surface->input("Emission Color");
+      if ((!strength->link && surface->get_emission_strength() == 0.0f) ||
+          (!color->link && is_zero(surface->get_emission_color())))
+      {
+        continue;
+      }
+      EmissionNode *emission = SplitEmission(_graph, surface);
+      AddClosureNode *add = _graph->create_node<AddClosureNode>();
+      _graph->relink(surface->output("BSDF"), add->output("Closure"));
+      _graph->connect(surface->output("BSDF"), add->input("Closure1"));
+      _graph->connect(emission->output("Emission"), add->input("Closure2"));
+      emissions.push_back(emission);
+    }
+
+    for (EmissionNode *emission : emissions) {
+      RewriteEmission(emission);
+    }
+    for (PrincipledVolumeNode *volume : volumes) {
+      RewriteVolume(volume);
+    }
+
+    if (_light.materialSync != HdCyclesGeometryLight::MaterialSync::GlowTintsLight) {
+      AddLightEmission();
+    }
+  }
+
+ private:
+  ShaderOutput *IsCameraRay()
+  {
+    if (!_isCameraRay) {
+      _isCameraRay = _graph->create_node<LightPathNode>()->output("Is Camera Ray");
+    }
+    return _isCameraRay;
+  }
+
+  /* A closure that is first for rays other than camera rays, second for camera rays. Either
+   * may be null for no closure. */
+  ShaderOutput *ByRay(ShaderOutput *other, ShaderOutput *camera)
+  {
+    MixClosureNode *mix = _graph->create_node<MixClosureNode>();
+    _graph->connect(IsCameraRay(), mix->input("Fac"));
+    if (other) {
+      _graph->connect(other, mix->input("Closure1"));
+    }
+    if (camera) {
+      _graph->connect(camera, mix->input("Closure2"));
+    }
+    return mix->output("Closure");
+  }
+
+  void RewriteEmission(EmissionNode *emission)
+  {
+    ShaderOutput *const output = emission->output("Emission");
+    switch (_light.materialSync) {
+      case HdCyclesGeometryLight::MaterialSync::GlowTintsLight: {
+        EmissionNode *lit = _graph->create_node<EmissionNode>();
+        lit->set_color(emission->get_color());
+        lit->set_strength(emission->get_strength());
+        ShareInput(_graph, emission->input("Color"), lit->input("Color"));
+        ShareInput(_graph, emission->input("Strength"), lit->input("Strength"));
+        MultiplyColor(_graph, lit->input("Color"), _tint, _tintOutput);
+        MultiplyFloat(_graph, lit->input("Strength"), _magnitude, nullptr);
+
+        MixClosureNode *mix = _graph->create_node<MixClosureNode>();
+        _graph->relink(output, mix->output("Closure"));
+        _graph->connect(IsCameraRay(), mix->input("Fac"));
+        _graph->connect(lit->output("Emission"), mix->input("Closure1"));
+        _graph->connect(output, mix->input("Closure2"));
+        break;
+      }
+      case HdCyclesGeometryLight::MaterialSync::Independent: {
+        MixClosureNode *mix = _graph->create_node<MixClosureNode>();
+        _graph->relink(output, mix->output("Closure"));
+        _graph->connect(IsCameraRay(), mix->input("Fac"));
+        _graph->connect(output, mix->input("Closure2"));
+        break;
+      }
+      case HdCyclesGeometryLight::MaterialSync::NoMaterialResponse:
+        _graph->disconnect(output);
+        break;
+    }
+  }
+
+  void RewriteVolume(PrincipledVolumeNode *volume)
+  {
+    ShaderInput *const strengths[] = {volume->input("Emission Strength"),
+                                      volume->input("Blackbody Intensity")};
+    ShaderInput *const colors[] = {volume->input("Emission Color"),
+                                   volume->input("Blackbody Tint")};
+    switch (_light.materialSync) {
+      case HdCyclesGeometryLight::MaterialSync::GlowTintsLight: {
+        MixFloatNode *strength = _graph->create_node<MixFloatNode>();
+        strength->set_a(_magnitude);
+        strength->set_b(1.0f);
+        strength->set_use_clamp(false);
+        _graph->connect(IsCameraRay(), strength->input("Factor"));
+
+        MixColorNode *color = _graph->create_node<MixColorNode>();
+        color->set_blend_type(NODE_MIX_BLEND);
+        color->set_a(_tint);
+        color->set_b(one_float3());
+        if (_tintOutput) {
+          _graph->connect(_tintOutput, color->input("A"));
+        }
+        _graph->connect(IsCameraRay(), color->input("Factor"));
+
+        for (ShaderInput *input : strengths) {
+          MultiplyFloat(_graph, input, 1.0f, strength->output("Result"));
+        }
+        for (ShaderInput *input : colors) {
+          MultiplyColor(_graph, input, one_float3(), color->output("Result"));
+        }
+        break;
+      }
+      case HdCyclesGeometryLight::MaterialSync::Independent:
+        for (ShaderInput *input : strengths) {
+          MultiplyFloat(_graph, input, 1.0f, IsCameraRay());
+        }
+        break;
+      case HdCyclesGeometryLight::MaterialSync::NoMaterialResponse:
+        for (ShaderInput *input : strengths) {
+          if (input->link) {
+            _graph->disconnect(input);
+          }
+          volume->set(input->socket_type, 0.0f);
+        }
+        break;
+    }
+  }
+
+  /* The emission the light's inputs give on their own, which camera rays see only when the
+   * material does not respond. */
+  void AddLightEmission()
+  {
+    EmissionNode *light = _graph->create_node<EmissionNode>();
+    light->set_color(_tint);
+    light->set_strength(_magnitude);
+    if (_tintOutput) {
+      _graph->connect(_tintOutput, light->input("Color"));
+    }
+
+    ShaderOutput *closure = light->output("Emission");
+    if (_light.materialSync == HdCyclesGeometryLight::MaterialSync::Independent) {
+      closure = ByRay(closure, nullptr);
+    }
+
+    if (ShaderOutput *const material = _terminal->link) {
+      AddClosureNode *add = _graph->create_node<AddClosureNode>();
+      _graph->disconnect(_terminal);
+      _graph->connect(material, add->input("Closure1"));
+      _graph->connect(closure, add->input("Closure2"));
+      closure = add->output("Closure");
+    }
+    _graph->connect(closure, _terminal);
+  }
+
+  ShaderGraph *const _graph;
+  const HdCyclesGeometryLight &_light;
+  ShaderInput *const _terminal;
+  float _magnitude = 0.0f;
+  float3 _tint = zero_float3();
+  ShaderOutput *_tintOutput = nullptr;
+  ShaderOutput *_isCameraRay = nullptr;
+};
+
+}  // namespace
+
+unique_ptr<ShaderGraph> HdCyclesGeometryLightGraph(HdCyclesMaterial *material,
+                                                   const HdRenderIndex &renderIndex,
+                                                   const HdCyclesGeometryLight &light,
+                                                   const bool volume,
+                                                   const std::vector<ustring> &primvarAovs)
+{
+  unique_ptr<ShaderGraph> graph = material ? material->BuildGraph(renderIndex) : nullptr;
+  if (graph && volume) {
+    graph = VolumeOnlyGraph(graph.get());
+    if (!graph->output()->input("Volume")->link) {
+      graph = nullptr;
+    }
+  }
+
+  if (!graph) {
+    graph = make_unique<ShaderGraph>();
+    if (volume) {
+      PrincipledVolumeNode *principled = graph->create_node<PrincipledVolumeNode>();
+      graph->connect(principled->output("Volume"), graph->output()->input("Volume"));
+    }
+    else {
+      PrincipledBsdfNode *principled = graph->create_node<PrincipledBsdfNode>();
+      graph->connect(principled->output("BSDF"), graph->output()->input("Surface"));
+      HdCyclesCreateAovOutputs(graph.get(), primvarAovs);
+    }
+  }
+
+  GeometryLightRewrite(graph.get(), light, volume).Rewrite();
+  return graph;
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

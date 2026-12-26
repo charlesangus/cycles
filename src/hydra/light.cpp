@@ -37,6 +37,47 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
 );
 // clang-format on
 
+float3 HdCyclesLightRadiance(const HdContainerDataSourceHandle &lightContainer)
+{
+  const GfVec3f color = GetTypedValue<GfVec3f>(
+      lightContainer, HdLightTokens->color, GfVec3f(1.0f, 1.0f, 1.0f));
+  float3 radiance = make_float3(color[0], color[1], color[2]);
+  radiance *= exp2(GetTypedValue<float>(lightContainer, HdLightTokens->exposure, 0.0f));
+  radiance *= GetTypedValue<float>(lightContainer, HdLightTokens->intensity, 1.0f);
+  return radiance;
+}
+
+std::optional<float> HdCyclesLightColorTemperature(
+    const HdContainerDataSourceHandle &lightContainer)
+{
+  if (!GetTypedValue<bool>(lightContainer, HdLightTokens->enableColorTemperature, false)) {
+    return std::nullopt;
+  }
+  if (auto ds = HdFloatDataSource::Cast(lightContainer->Get(HdLightTokens->colorTemperature))) {
+    return ds->GetTypedValue(0.0f);
+  }
+  return std::nullopt;
+}
+
+/* The USD light data source looks unrecognised names up as attribute names, so the input is
+ * asked for by its full name; the bare name covers delegates that strip the `inputs:` prefix. */
+std::string HdCyclesLightgroup(const HdContainerDataSourceHandle &primDs)
+{
+  static const TfToken lightgroupToken("cycles:lightgroup", TfToken::Immortal);
+  static const TfToken lightgroupInputToken("inputs:cycles:lightgroup", TfToken::Immortal);
+
+  const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  for (const TfToken &name : {lightgroupInputToken, lightgroupToken}) {
+    if (auto ds = HdSampledDataSource::Cast(lightDs ? lightDs->Get(name) : nullptr)) {
+      std::string lightgroup = LightgroupName(ds->GetValue(0.0f));
+      if (!lightgroup.empty()) {
+        return lightgroup;
+      }
+    }
+  }
+  return LightgroupName(ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs), lightgroupToken));
+}
+
 HdCyclesLight::HdCyclesLight(const SdfPath &sprimId, const TfToken &lightType)
     : HdLight(sprimId), _lightType(lightType)
 {
@@ -97,16 +138,7 @@ void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
   }
 
   if (dirtyBits & DirtyBits::DirtyParams) {
-    float3 strength = make_float3(1.0f, 1.0f, 1.0f);
-
-    {
-      const GfVec3f color = GetTypedValue<GfVec3f>(
-          lightDs, HdLightTokens->color, GfVec3f(1.0f, 1.0f, 1.0f));
-      strength = make_float3(color[0], color[1], color[2]);
-    }
-
-    strength *= exp2(GetTypedValue<float>(lightDs, HdLightTokens->exposure, 0.0f));
-    strength *= GetTypedValue<float>(lightDs, HdLightTokens->intensity, 1.0f);
+    float3 strength = HdCyclesLightRadiance(lightDs);
 
     const bool matchLightLevels = static_cast<HdCyclesSession *>(renderParam)->matchLightLevels;
     if (_lightType == HdPrimTypeTokens->distantLight) {
@@ -210,24 +242,7 @@ void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
     }
     _light->set_is_enabled(visible);
 
-    /* A light input, `inputs:cycles:lightgroup`, wins over the primvar geometry reads. The USD
-     * light data source looks unrecognised names up as attribute names, so the input is asked
-     * for by its full name; the bare name covers delegates that strip the `inputs:` prefix. */
-    static const TfToken lightgroupToken("cycles:lightgroup", TfToken::Immortal);
-    static const TfToken lightgroupInputToken("inputs:cycles:lightgroup", TfToken::Immortal);
-    std::string lightgroup;
-    for (const TfToken &name : {lightgroupInputToken, lightgroupToken}) {
-      if (auto ds = HdSampledDataSource::Cast(lightDs ? lightDs->Get(name) : nullptr)) {
-        lightgroup = LightgroupName(ds->GetValue(0.0f));
-      }
-      if (!lightgroup.empty()) {
-        break;
-      }
-    }
-    if (lightgroup.empty()) {
-      lightgroup = LightgroupName(
-          ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs), lightgroupToken));
-    }
+    const std::string lightgroup = HdCyclesLightgroup(primDs);
     if (_object->get_lightgroup() != ustring(lightgroup)) {
       _object->set_lightgroup(ustring(lightgroup));
       _object->tag_update(lock.scene);
@@ -325,29 +340,23 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
   bool hasColorTemperature = false;
 
   if (lightContainer) {
-    const bool enableColorTemperature = GetTypedValue<bool>(
-        lightContainer, HdLightTokens->enableColorTemperature, false);
+    if (const std::optional<float> temperature = HdCyclesLightColorTemperature(lightContainer)) {
+      BlackbodyNode *blackbodyNode = graph->create_node<BlackbodyNode>();
+      blackbodyNode->set_temperature(*temperature);
 
-    if (enableColorTemperature) {
-      if (auto ds = HdFloatDataSource::Cast(lightContainer->Get(HdLightTokens->colorTemperature)))
-      {
-        BlackbodyNode *blackbodyNode = graph->create_node<BlackbodyNode>();
-        blackbodyNode->set_temperature(ds->GetTypedValue(0.0f));
+      if (_lightType == HdPrimTypeTokens->domeLight) {
+        VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
+        mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
+        mathNode->set_vector2(_domeStrength);
 
-        if (_lightType == HdPrimTypeTokens->domeLight) {
-          VectorMathNode *mathNode = graph->create_node<VectorMathNode>();
-          mathNode->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
-          mathNode->set_vector2(_domeStrength);
-
-          graph->connect(blackbodyNode->output("Color"), mathNode->input("Vector1"));
-          graph->connect(mathNode->output("Vector"), outputNode->input("Color"));
-        }
-        else {
-          graph->connect(blackbodyNode->output("Color"), outputNode->input("Color"));
-        }
-
-        hasColorTemperature = true;
+        graph->connect(blackbodyNode->output("Color"), mathNode->input("Vector1"));
+        graph->connect(mathNode->output("Vector"), outputNode->input("Color"));
       }
+      else {
+        graph->connect(blackbodyNode->output("Color"), outputNode->input("Color"));
+      }
+
+      hasColorTemperature = true;
     }
 
     if (auto ds = HdAssetPathDataSource::Cast(lightContainer->Get(HdLightTokens->shapingIesFile)))

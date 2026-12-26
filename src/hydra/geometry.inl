@@ -5,16 +5,20 @@
 
 #include "hydra/geometry.h"
 #include "hydra/instancer.h"
+#include "hydra/light.h"
 #include "hydra/material.h"
 #include "hydra/session.h"
 #include "hydra/util.h"
 #include "scene/geometry.h"
+#include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
+#include "scene/shader_graph.h"
 #include "util/hash.h"
 
 #include <pxr/imaging/hd/categoriesSchema.h>
+#include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/materialBindingSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
 #include <pxr/imaging/hd/primvarsSchema.h>
@@ -132,32 +136,19 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       materialId = pathDs->GetTypedValue(0.0f);
     }
     Base::SetMaterialId(materialId);
+  }
 
-    const auto *const material = static_cast<const HdCyclesMaterial *>(
-        sceneDelegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material,
-                                                 Base::GetMaterialId()));
-
-    Shader *const boundShader = material ? material->GetCyclesShader() : nullptr;
-
-    array<Node *> usedShaders(1);
-    if constexpr (std::is_same_v<CyclesBase, CCL_NS::Volume>) {
-      /* Volume::create_volume_mesh builds nothing without a volume shader, so a volume with no
-       * material, or one with only a surface, would never draw. Materials are synced before
-       * rprims, so has_volume_connected is current for the bound graph. */
-      Shader *const volumeShader = material ? material->GetVolumeShader() : nullptr;
-      usedShaders[0] = (volumeShader && volumeShader->has_volume_connected) ?
-                           volumeShader :
-                           lock.scene->default_volume;
+  /* The light inputs and the bound material's network reach the prim as primvar edits. */
+  const bool materialDirty = *dirtyBits & HdChangeTracker::DirtyMaterialId;
+  if (materialDirty || primvarsDirty) {
+    ReadLight(primDs);
+  }
+  if (materialDirty || (primvarsDirty && (_light || _lightShader))) {
+    if (materialDirty) {
+      array<Node *> noShaders;
+      _geom->set_used_shaders(noShaders);
     }
-    else {
-      usedShaders[0] = boundShader ? boundShader : lock.scene->default_surface;
-    }
-
-    for (Node *shader : usedShaders) {
-      static_cast<Shader *>(shader)->tag_used(lock.scene);
-    }
-
-    _geom->set_used_shaders(usedShaders);
+    SyncLightShader(sceneDelegate->GetRenderIndex(), lock.scene);
   }
 
   if (HdChangeTracker::IsPrimIdDirty(*dirtyBits, id)) {
@@ -244,6 +235,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   bool rebuild = false;
   Populate(sceneDelegate, *dirtyBits, rebuild);
 
+  if (_light && _lightNormalize && WorldArea() != _lightArea) {
+    SyncLightShader(sceneDelegate->GetRenderIndex(), lock.scene);
+  }
+
   if (_geom->is_modified() || rebuild) {
     _geom->tag_update(lock.scene, rebuild);
   }
@@ -267,6 +262,11 @@ void HdCyclesGeometry<Base, CyclesBase>::SyncAovPrimvars(const HdRenderIndex &re
     return;
   }
 
+  /* The light shader copies the material's AOV outputs, which follow the requested AOVs. */
+  if (_light) {
+    SyncLightShader(renderIndex, (Scene *)_geom->get_owner());
+  }
+
   PopulatePrimvars(sceneIndex->GetPrim(Base::GetId()));
 
   if (_geom->is_modified()) {
@@ -284,15 +284,11 @@ bool HdCyclesGeometry<Base, CyclesBase>::NeedsPrimvar(const ustring name,
          _geom->need_attribute(scene, name) || (_session && _session->AovsNeedPrimvar(name, std));
 }
 
-/* The light group is a constant string or token primvar, `primvars:cycles:lightgroup`. */
 template<typename Base, typename CyclesBase>
 void HdCyclesGeometry<Base, CyclesBase>::PopulateLightgroup(
     const HdContainerDataSourceHandle &primDs)
 {
-  static const TfToken lightgroupToken("cycles:lightgroup", TfToken::Immortal);
-
-  const VtValue value = ReadPrimvar(HdPrimvarsSchema::GetFromParent(primDs), lightgroupToken);
-  _lightgroup = ustring(LightgroupName(value));
+  _lightgroup = ustring(HdCyclesLightgroup(primDs));
 
   for (Object *instance : _instances) {
     instance->set_lightgroup(_lightgroup);
@@ -351,6 +347,163 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
     lock.scene->delete_node(_geom);
   }
   _geom = nullptr;
+
+  if (_lightShader && !keep_nodes) {
+    lock.scene->delete_node(_lightShader);
+  }
+  _lightShader = nullptr;
+  _light.reset();
+}
+
+template<typename Base, typename CyclesBase>
+Shader *HdCyclesGeometry<Base, CyclesBase>::MaterialShader(const HdRenderIndex &renderIndex,
+                                                           Scene *scene) const
+{
+  const auto *const material = static_cast<const HdCyclesMaterial *>(
+      renderIndex.GetSprim(HdPrimTypeTokens->material, Base::GetMaterialId()));
+
+  if constexpr (std::is_same_v<CyclesBase, CCL_NS::Volume>) {
+    /* Volume::create_volume_mesh builds nothing without a volume shader, so a volume with no
+     * material, or one with only a surface, would never draw. Materials are synced before
+     * rprims, so has_volume_connected is current for the bound graph. */
+    Shader *const volumeShader = material ? material->GetVolumeShader() : nullptr;
+    return (volumeShader && volumeShader->has_volume_connected) ? volumeShader :
+                                                                  scene->default_volume;
+  }
+  else {
+    Shader *const boundShader = material ? material->GetCyclesShader() : nullptr;
+    return boundShader ? boundShader : scene->default_surface;
+  }
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::ReadLight(const HdContainerDataSourceHandle &primDs)
+{
+  const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  if (!GetTypedValue<bool>(lightDs, HdTokens->isLight, false)) {
+    _light.reset();
+    _lightNormalize = false;
+    return;
+  }
+
+  static const TfToken independentToken("independent", TfToken::Immortal);
+  static const TfToken noMaterialResponseToken("noMaterialResponse", TfToken::Immortal);
+
+  HdCyclesGeometryLight light;
+  light.scale = HdCyclesLightRadiance(lightDs);
+  light.colorTemperature = HdCyclesLightColorTemperature(lightDs);
+  const TfToken syncMode = GetTypedValue<TfToken>(lightDs, HdTokens->materialSyncMode);
+  if (syncMode == independentToken) {
+    light.materialSync = HdCyclesGeometryLight::MaterialSync::Independent;
+  }
+  else if (syncMode == noMaterialResponseToken) {
+    light.materialSync = HdCyclesGeometryLight::MaterialSync::NoMaterialResponse;
+  }
+  _light = light;
+  _lightNormalize = GetTypedValue<bool>(lightDs, HdLightTokens->normalize, false);
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::SyncLightShader(const HdRenderIndex &renderIndex,
+                                                         Scene *scene)
+{
+  Shader *const materialShader = MaterialShader(renderIndex, scene);
+  Shader *shader = materialShader;
+
+  if (_light) {
+    HdCyclesGeometryLight light = *_light;
+    _lightArea = _lightNormalize ? WorldArea() : 0.0f;
+    if (_lightArea > 0.0f) {
+      light.scale /= _lightArea;
+    }
+
+    auto *const material = static_cast<HdCyclesMaterial *>(
+        renderIndex.GetSprim(HdPrimTypeTokens->material, Base::GetMaterialId()));
+    constexpr bool volume = std::is_same_v<CyclesBase, CCL_NS::Volume>;
+    unique_ptr<ShaderGraph> graph = HdCyclesGeometryLightGraph(
+        material,
+        renderIndex,
+        light,
+        volume,
+        _session ? _session->GetPrimvarAovs() : std::vector<ustring>());
+
+    if (!_lightShader) {
+      _lightShader = scene->create_node<Shader>();
+      _lightShader->name = ustring(Base::GetId().GetString());
+    }
+    for (const SocketType &socket : materialShader->type->inputs) {
+      _lightShader->set_value(socket, *materialShader, socket);
+    }
+    /* Cycles leaves a dim emitter out of light sampling, but a light is meant to be sampled. */
+    if (_lightShader->get_emission_sampling_method() == EMISSION_SAMPLING_AUTO) {
+      _lightShader->set_emission_sampling_method(EMISSION_SAMPLING_FRONT_BACK);
+    }
+    _lightShader->set_graph(std::move(graph));
+    _lightShader->tag_modified();
+    _lightShader->tag_update(scene);
+    shader = _lightShader;
+  }
+
+  shader->tag_used(scene);
+
+  array<Node *> usedShaders = _geom->get_used_shaders();
+  if (usedShaders.empty()) {
+    usedShaders.resize(1);
+  }
+  usedShaders[0] = shader;
+  _geom->set_used_shaders(usedShaders);
+
+  if (!_light && _lightShader) {
+    scene->delete_node(_lightShader);
+    _lightShader = nullptr;
+  }
+}
+
+template<typename Base, typename CyclesBase>
+float HdCyclesGeometry<Base, CyclesBase>::WorldArea() const
+{
+  if constexpr (std::is_same_v<CyclesBase, CCL_NS::Mesh>) {
+    if (_instances.empty()) {
+      return 0.0f;
+    }
+    const Transform tfm = _instances[0]->get_tfm();
+    const bool subdivision = _geom->get_subdivision_type() != CyclesBase::SUBDIVISION_NONE;
+    const Attribute *const attrP = (subdivision ? _geom->subd_attributes : _geom->attributes)
+                                       .find(ATTR_STD_POSITION);
+    if (!attrP) {
+      return 0.0f;
+    }
+    const packed_float3 *const points = attrP->template data<packed_float3>();
+    const auto triangleArea = [&](const int a, const int b, const int c) {
+      const float3 pa = transform_point(&tfm, static_cast<float3>(points[a]));
+      const float3 pb = transform_point(&tfm, static_cast<float3>(points[b]));
+      const float3 pc = transform_point(&tfm, static_cast<float3>(points[c]));
+      return 0.5f * len(cross(pb - pa, pc - pa));
+    };
+
+    double area = 0.0;
+    if (subdivision) {
+      const int *const corners = _geom->get_subd_face_corners().data();
+      for (size_t i = 0; i < _geom->get_num_subd_faces(); ++i) {
+        const typename CyclesBase::SubdFace face = _geom->get_subd_face(i);
+        for (int k = 1; k + 1 < face.num_corners; ++k) {
+          area += triangleArea(corners[face.start_corner],
+                               corners[face.start_corner + k],
+                               corners[face.start_corner + k + 1]);
+        }
+      }
+    }
+    else {
+      for (size_t i = 0; i < _geom->num_triangles(); ++i) {
+        const typename CyclesBase::Triangle triangle = _geom->get_triangle(i);
+        area += triangleArea(triangle.v[0], triangle.v[1], triangle.v[2]);
+      }
+    }
+    return static_cast<float>(area);
+  }
+  else {
+    return 0.0f;
+  }
 }
 
 template<typename Base, typename CyclesBase>

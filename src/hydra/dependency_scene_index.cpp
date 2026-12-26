@@ -8,20 +8,31 @@
 #include <pxr/imaging/hd/dependenciesSchema.h>
 #include <pxr/imaging/hd/dependencySchema.h>
 #include <pxr/imaging/hd/filteringSceneIndex.h>
+#include <pxr/imaging/hd/lightSchema.h>
 #include <pxr/imaging/hd/mapContainerDataSource.h>
+#include <pxr/imaging/hd/materialBindingSchema.h>
+#include <pxr/imaging/hd/materialBindingsSchema.h>
+#include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/overlayContainerDataSource.h>
+#include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/retainedDataSource.h>
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/imaging/hd/volumeFieldBindingSchema.h>
 #include <pxr/imaging/hd/volumeFieldSchema.h>
 
 #include <algorithm>
+#include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 // clang-format off
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
   (cycles_volumeFieldBindingToDependency)
+  (cycles_lightToPrimvars)
+  (cycles_lightToDependency)
+  (cycles_materialToPrimvars)
+  (cycles_materialBindingsToDependency)
+  ((cyclesLightPrimvar, "__cyclesLight"))
 );
 // clang-format on
 
@@ -62,9 +73,75 @@ HdContainerDataSourceHandle BindingDependency()
   return dependency;
 }
 
-class VolumePrimDataSource final : public HdContainerDataSource {
+HdLocatorDataSourceHandle LocatorDataSource(const HdDataSourceLocator &locator)
+{
+  return HdRetainedTypedSampledDataSource<HdDataSourceLocator>::New(locator);
+}
+
+/* Hydra maps no change of the light container to an rprim dirty bit, so a geometry light learns of
+ * edits to its light inputs, or to the material it rewrites, through a primvar of its own. Naming
+ * a single primvar keeps the points and normals from resyncing with it. */
+const HdLocatorDataSourceHandle &LightPrimvarLocator()
+{
+  static const HdLocatorDataSourceHandle locator = LocatorDataSource(
+      HdPrimvarsSchema::GetDefaultLocator().Append(_tokens->cyclesLightPrimvar));
+  return locator;
+}
+
+HdContainerDataSourceHandle LightDependencies(const HdContainerDataSourceHandle &primDs)
+{
+  static const HdContainerDataSourceHandle selfDependencies = [] {
+    const HdLocatorDataSourceHandle light = LocatorDataSource(HdLightSchema::GetDefaultLocator());
+    const HdLocatorDataSourceHandle dependencies = LocatorDataSource(
+        HdDependenciesSchema::GetDefaultLocator());
+    const HdLocatorDataSourceHandle bindings = LocatorDataSource(
+        HdMaterialBindingsSchema::GetDefaultLocator());
+    return HdRetainedContainerDataSource::New(
+        _tokens->cycles_lightToPrimvars,
+        HdDependencySchema::Builder()
+            .SetDependedOnDataSourceLocator(light)
+            .SetAffectedDataSourceLocator(LightPrimvarLocator())
+            .Build(),
+        /* Whether the prim is a light decides whether its material is depended on. */
+        _tokens->cycles_lightToDependency,
+        HdDependencySchema::Builder()
+            .SetDependedOnDataSourceLocator(light)
+            .SetAffectedDataSourceLocator(dependencies)
+            .Build(),
+        _tokens->cycles_materialBindingsToDependency,
+        HdDependencySchema::Builder()
+            .SetDependedOnDataSourceLocator(bindings)
+            .SetAffectedDataSourceLocator(dependencies)
+            .Build());
+  }();
+
+  const HdContainerDataSourceHandle lightDs = HdLightSchema::GetFromParent(primDs).GetContainer();
+  const auto isLight = HdBoolDataSource::Cast(lightDs ? lightDs->Get(HdTokens->isLight) : nullptr);
+  if (!isLight || !isLight->GetTypedValue(0.0f)) {
+    return selfDependencies;
+  }
+
+  const HdPathDataSourceHandle materialPath =
+      HdMaterialBindingsSchema::GetFromParent(primDs).GetMaterialBinding().GetPath();
+  if (!materialPath) {
+    return selfDependencies;
+  }
+
+  static const HdLocatorDataSourceHandle material = LocatorDataSource(
+      HdMaterialSchema::GetDefaultLocator());
+  return HdOverlayContainerDataSource::New(
+      selfDependencies,
+      HdRetainedContainerDataSource::New(_tokens->cycles_materialToPrimvars,
+                                         HdDependencySchema::Builder()
+                                             .SetDependedOnPrimPath(materialPath)
+                                             .SetDependedOnDataSourceLocator(material)
+                                             .SetAffectedDataSourceLocator(LightPrimvarLocator())
+                                             .Build()));
+}
+
+class GeometryPrimDataSource final : public HdContainerDataSource {
  public:
-  HD_DECLARE_DATASOURCE(VolumePrimDataSource);
+  HD_DECLARE_DATASOURCE(GeometryPrimDataSource);
 
   TfTokenVector GetNames() override
   {
@@ -83,16 +160,24 @@ class VolumePrimDataSource final : public HdContainerDataSource {
       return _input->Get(name);
     }
 
-    const HdContainerDataSourceHandle fields = HdMapContainerDataSource::New(
-        FieldDependency, HdVolumeFieldBindingSchema::GetFromParent(_input).GetContainer());
-    return HdOverlayContainerDataSource::New(
-        HdDependenciesSchema::GetFromParent(_input).GetContainer(), fields, BindingDependency());
+    std::vector<HdContainerDataSourceHandle> dependencies = {
+        HdDependenciesSchema::GetFromParent(_input).GetContainer(), LightDependencies(_input)};
+    if (_volume) {
+      dependencies.push_back(HdMapContainerDataSource::New(
+          FieldDependency, HdVolumeFieldBindingSchema::GetFromParent(_input).GetContainer()));
+      dependencies.push_back(BindingDependency());
+    }
+    return HdOverlayContainerDataSource::New(dependencies.size(), dependencies.data());
   }
 
  private:
-  VolumePrimDataSource(const HdContainerDataSourceHandle &input) : _input(input) {}
+  GeometryPrimDataSource(const HdContainerDataSourceHandle &input, const bool volume)
+      : _input(input), _volume(volume)
+  {
+  }
 
   const HdContainerDataSourceHandle _input;
+  const bool _volume;
 };
 
 TF_DECLARE_REF_PTRS(DependencySceneIndex);
@@ -107,8 +192,11 @@ class DependencySceneIndex final : public HdSingleInputFilteringSceneIndexBase {
   HdSceneIndexPrim GetPrim(const SdfPath &primPath) const override
   {
     HdSceneIndexPrim prim = _GetInputSceneIndex()->GetPrim(primPath);
-    if (prim.dataSource && prim.primType == HdPrimTypeTokens->volume) {
-      prim.dataSource = VolumePrimDataSource::New(prim.dataSource);
+    if (prim.dataSource &&
+        (prim.primType == HdPrimTypeTokens->volume || prim.primType == HdPrimTypeTokens->mesh))
+    {
+      prim.dataSource = GeometryPrimDataSource::New(prim.dataSource,
+                                                    prim.primType == HdPrimTypeTokens->volume);
     }
     return prim;
   }

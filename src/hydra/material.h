@@ -7,7 +7,10 @@
 
 #include "hydra/config.h"
 #include "util/param.h"
+#include "util/types_float3.h"
+#include "util/unique_ptr.h"
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +30,28 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
  * that writes the primvar under the name `primvars:<name>`. */
 void HdCyclesCreateAovOutputs(CCL_NS::ShaderGraph *graph,
                               const std::vector<CCL_NS::ustring> &primvarAovs);
+
+/* What a LightAPI mesh or volume makes of the emission of its material. */
+struct HdCyclesGeometryLight {
+  enum class MaterialSync { GlowTintsLight, Independent, NoMaterialResponse };
+
+  /* The radiance multiplier of the light's inputs, normalization included. */
+  CCL_NS::float3 scale = CCL_NS::make_float3(1.0f, 1.0f, 1.0f);
+  std::optional<float> colorTemperature;
+  MaterialSync materialSync = MaterialSync::GlowTintsLight;
+};
+
+class HdCyclesMaterial;
+
+/* The shader graph of a geometry light: the surface of material, or its volume output when volume
+ * is set, with its emission rewritten for light. A null material, or one with no network, stands
+ * for Cycles' default surface or volume. */
+CCL_NS::unique_ptr<CCL_NS::ShaderGraph> HdCyclesGeometryLightGraph(
+    HdCyclesMaterial *material,
+    const PXR_NS::HdRenderIndex &renderIndex,
+    const HdCyclesGeometryLight &light,
+    bool volume,
+    const std::vector<CCL_NS::ustring> &primvarAovs);
 
 class HdCyclesMaterial final : public PXR_NS::HdMaterial {
  public:
@@ -56,6 +81,11 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   /* Rebuilds the shader graph from the render index's scene, after the primvar AOVs the session
    * renders changed. The caller holds the scene lock. */
   void SyncAovOutputs(const PXR_NS::HdRenderIndex &renderIndex, CCL_NS::Scene *scene);
+
+  /* A graph built afresh from the material's network in the render index's scene, or null when
+   * there is none. The material's shaders and what it reports to the session are left as they
+   * are. */
+  CCL_NS::unique_ptr<CCL_NS::ShaderGraph> BuildGraph(const PXR_NS::HdRenderIndex &renderIndex);
 
  private:
   struct NodeDesc {
@@ -87,6 +117,8 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
                          const PXR_NS::SdfPath &nodePath,
                          CCL_NS::ShaderGraph *shaderGraph);
 
+  CCL_NS::unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(
+      PXR_NS::HdMaterialNetworkSchema network);
   void PopulateShaderGraph(PXR_NS::HdMaterialNetworkSchema network, CCL_NS::Scene *scene);
   void UpdateVolumeShader(CCL_NS::ShaderGraph *graph, CCL_NS::Scene *scene);
   void PopulateFallbackShaderGraph(bool rebuild = false);
@@ -117,6 +149,8 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
   std::vector<std::string> _graphRejections;
   std::vector<std::string> _parameterRejections;
   std::vector<std::string> _settingRejections;
+  /* Set while BuildGraph repeats a build whose rejections were already warned about. */
+  bool _quietRejections = false;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

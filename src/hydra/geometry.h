@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hydra/config.h"
+#include "hydra/material.h"
 #include "hydra/util.h"
 #include "kernel/types.h"
 #include "util/param.h"
@@ -18,6 +19,7 @@ PXR_NAMESPACE_OPEN_SCOPE
 class HdRenderIndex;
 PXR_NAMESPACE_CLOSE_SCOPE
 
+#include <optional>
 #include <vector>
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
@@ -78,12 +80,34 @@ class HdCyclesGeometry : public Base, public HdCyclesPrimvarSync {
 
   void ApplyObjectSettings(CCL_NS::Object *instance) const;
 
+  /* The shader the bound material gives the geometry, or Cycles' default. */
+  CCL_NS::Shader *MaterialShader(const PXR_NS::HdRenderIndex &renderIndex,
+                                 CCL_NS::Scene *scene) const;
+
+  /* Reads the light container a LightAPI gives the prim into _light. */
+  void ReadLight(const PXR_NS::HdContainerDataSourceHandle &primDs);
+
+  /* Binds the light shader while the prim is a light, else the material's shader. */
+  void SyncLightShader(const PXR_NS::HdRenderIndex &renderIndex, CCL_NS::Scene *scene);
+
+  /* The surface area of the geometry under its first instance's transform, zero when it is not
+   * known. */
+  float WorldArea() const;
+
   const HdCyclesSession *_session = nullptr;
   PXR_NS::GfMatrix4d _geomTransform;
   /* The transform at evenly spaced times over the shutter, empty when it does not move. */
   std::vector<PXR_NS::GfMatrix4d> _geomMotion;
   CCL_NS::ustring _lightgroup;
   HdCyclesObjectSettings _objectSettings;
+
+  /* The light the prim is, before normalization, or none. */
+  std::optional<HdCyclesGeometryLight> _light;
+  bool _lightNormalize = false;
+  /* The area the light shader's emission is normalized by. */
+  float _lightArea = 0.0f;
+  /* A shader of the prim's own, so the emission rewrite leaves the material's other users be. */
+  CCL_NS::Shader *_lightShader = nullptr;
 };
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

@@ -13,11 +13,26 @@
 #include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 
+#include <optional>
+#include <string>
+
 PXR_NAMESPACE_OPEN_SCOPE
 class HdRenderIndex;
 PXR_NAMESPACE_CLOSE_SCOPE
 
 HDCYCLES_NAMESPACE_OPEN_SCOPE
+
+/* The colour, intensity and exposure of a light container, multiplied: the radiance UsdLux gives
+ * the light before any normalization. */
+CCL_NS::float3 HdCyclesLightRadiance(const PXR_NS::HdContainerDataSourceHandle &lightContainer);
+
+/* The colour temperature a light container enables, or none. */
+std::optional<float> HdCyclesLightColorTemperature(
+    const PXR_NS::HdContainerDataSourceHandle &lightContainer);
+
+/* The light group of a prim: its light input `inputs:cycles:lightgroup`, else its primvar
+ * `primvars:cycles:lightgroup`. Empty when it has neither. */
+std::string HdCyclesLightgroup(const PXR_NS::HdContainerDataSourceHandle &primDs);
 
 class HdCyclesLight final : public PXR_NS::HdLight {
  public:
