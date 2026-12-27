@@ -135,7 +135,6 @@ void MoveLink(ShaderGraph *graph, ShaderInput *from, ShaderInput *to)
   }
 }
 
-/* Multiplies what input receives by factor. An input left at one takes factor as it is. */
 void MultiplyInput(ShaderGraph *graph, ShaderInput *input, ShaderOutput *factor)
 {
   if (!input) {
