@@ -487,7 +487,11 @@ void HdCyclesLight::SyncPrim(const HdSceneIndexPrim &prim,
         shaping = true;
       }
 
-      _light->set_light_type(shaping ? LIGHT_SPOT : LIGHT_POINT);
+      /* Cycles bounds a spot light's samples by the tangent of its half angle, which leaves a cone
+       * wider than a hemisphere with no samples at all; such a cone is a point light cut in its
+       * shader instead. */
+      const bool wideCone = spot_light->get_angle() > M_PI_F;
+      _light->set_light_type(shaping && !wideCone ? LIGHT_SPOT : LIGHT_POINT);
     }
 
     bool visible = true;
@@ -628,12 +632,22 @@ void HdCyclesLight::PopulateShaderGraph(const HdContainerDataSourceHandle &light
 
     EmissionDirection emission(graph.get());
 
-    if (matchLightLevels && _light->get_light_type() == LIGHT_SPOT) {
+    const bool spot = _light->get_light_type() == LIGHT_SPOT;
+    const bool coneInShader = !spot && _lightType == HdPrimTypeTokens->sphereLight &&
+                              GetTypedDataSource<float>(
+                                  lightContainer, HdLightTokens->shapingConeAngle) != nullptr;
+    if ((matchLightLevels && spot) || coneInShader) {
       const float cutoff = static_cast<SpotLight *>(_light)->get_angle() * 0.5f;
       const float softness = clamp(
           GetTypedValue<float>(lightContainer, HdLightTokens->shapingConeSoftness, 0.0f),
           0.0f,
           1.0f);
+      if (coneInShader && softness == 0.0f && cutoff < M_PI_F) {
+        MultiplyInput(
+            graph.get(),
+            strengthInput,
+            MathOutput(graph.get(), NODE_MATH_LESS_THAN, emission.OffAxisAngle(), cutoff));
+      }
       if (softness > 0.0f) {
         MapRangeNode *edge = graph->create_node<MapRangeNode>();
         edge->set_range_type(NODE_MAP_RANGE_SMOOTHSTEP);
