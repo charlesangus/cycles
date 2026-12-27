@@ -57,7 +57,8 @@ class HdCyclesLight final : public PXR_NS::HdLight {
                 PXR_NS::HdRenderParam *renderParam,
                 PXR_NS::HdDirtyBits dirtyBits);
 
-  void PopulateShaderGraph(const PXR_NS::HdContainerDataSourceHandle &lightContainer);
+  void PopulateShaderGraph(const PXR_NS::HdContainerDataSourceHandle &lightContainer,
+                           bool matchLightLevels);
 
   CCL_NS::Object *_object = nullptr;
   CCL_NS::Light *_light = nullptr;
