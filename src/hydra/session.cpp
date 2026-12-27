@@ -297,7 +297,7 @@ void HdCyclesSession::UpdateScene()
   if (scene->light_manager->need_update()) {
     Light *background_light = nullptr;
     ustring background_lightgroup;
-    bool have_lights = false;
+    bool have_lights = !_geometryLights.empty();
     for (Object *object : scene->objects) {
       if (!object->get_geometry()->is_light()) {
         continue;
@@ -380,6 +380,16 @@ void HdCyclesSession::RemoveGeometryCategories(const SdfPath &geometry)
 {
   if (_geometryCategories.erase(geometry)) {
     _lightLinkingChanged = true;
+  }
+}
+
+void HdCyclesSession::SetGeometryLight(const SdfPath &geometry, const bool isLight)
+{
+  const bool changed = isLight ? _geometryLights.insert(geometry).second :
+                                 (_geometryLights.erase(geometry) != 0);
+  if (changed) {
+    session->scene->light_manager->tag_update(session->scene.get(),
+                                              LightManager::LIGHT_MODIFIED);
   }
 }
 

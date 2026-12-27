@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,6 +117,11 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
                              std::vector<PXR_NS::TfTokenVector> instanceCategories);
 
   void RemoveGeometryCategories(const PXR_NS::SdfPath &geometry);
+
+  /* Whether a geometry is a mesh or volume light. Such a light is emissive geometry and no light
+   * object, yet it keeps UpdateScene() from lighting the scene with the default background as a
+   * scene without lights is. The caller holds the scene lock. */
+  void SetGeometryLight(const PXR_NS::SdfPath &geometry, bool isLight);
 
   /* An explicit background transparency, which wins over the default UpdateScene() picks from
    * the lights; nullopt goes back to that default. The caller holds the scene lock. */
@@ -405,6 +411,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::map<PXR_NS::SdfPath, LightLinks> _lightLinks;
   std::unordered_map<PXR_NS::SdfPath, GeometryCategories, PXR_NS::SdfPath::Hash>
       _geometryCategories;
+  std::set<PXR_NS::SdfPath> _geometryLights;
   bool _lightLinkingChanged = false;
   /* Whether objects may hold sets other than the defaults. */
   bool _lightLinkingApplied = false;

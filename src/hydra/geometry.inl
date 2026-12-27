@@ -142,6 +142,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   const bool materialDirty = *dirtyBits & HdChangeTracker::DirtyMaterialId;
   if (materialDirty || primvarsDirty) {
     ReadLight(primDs);
+    session->SetGeometryLight(id, _light.has_value());
   }
   if (materialDirty || (primvarsDirty && (_light || _lightShader))) {
     if (materialDirty) {
@@ -335,6 +336,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
   const bool keep_nodes = session->keep_nodes;
 
   session->RemoveGeometryCategories(Base::GetId());
+  session->SetGeometryLight(Base::GetId(), false);
 
   /* Objects go first: removing an object reads its geometry's volume state and used shaders. */
   if (!keep_nodes) {
