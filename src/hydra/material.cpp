@@ -1368,6 +1368,19 @@ class GeometryLightRewrite {
 
   void Rewrite()
   {
+    /* UsdLux: under noMaterialResponse the geometry is a plain light, so nothing of its
+     * material may reflect, refract, scatter or absorb. */
+    if (_light.materialSync == HdCyclesGeometryLight::MaterialSync::NoMaterialResponse) {
+      for (const char *closure : {"Surface", "Volume"}) {
+        ShaderInput *const input = _graph->output()->input(closure);
+        if (input->link) {
+          _graph->disconnect(input);
+        }
+      }
+      AddLightEmission();
+      return;
+    }
+
     std::vector<EmissionNode *> emissions;
     std::vector<PrincipledVolumeNode *> volumes;
     std::vector<PrincipledBsdfNode *> surfaces;
@@ -1469,7 +1482,6 @@ class GeometryLightRewrite {
         break;
       }
       case HdCyclesGeometryLight::MaterialSync::NoMaterialResponse:
-        _graph->disconnect(output);
         break;
     }
   }
@@ -1511,12 +1523,6 @@ class GeometryLightRewrite {
         }
         break;
       case HdCyclesGeometryLight::MaterialSync::NoMaterialResponse:
-        for (ShaderInput *input : strengths) {
-          if (input->link) {
-            _graph->disconnect(input);
-          }
-          volume->set(input->socket_type, 0.0f);
-        }
         break;
     }
   }
