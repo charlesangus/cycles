@@ -30,7 +30,7 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
 
 template<typename Base, typename CyclesBase>
 HdCyclesGeometry<Base, CyclesBase>::HdCyclesGeometry(const SdfPath &rprimId)
-    : Base(rprimId), _geomTransform(1.0)
+    : Base(rprimId), _geomTransform(1.0), _displayColor(DefaultDisplayColor())
 {
 }
 
@@ -154,6 +154,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     }
   }
 
+  bool resized = false;
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
       HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
   {
@@ -177,6 +178,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
     const size_t oldSize = _instances.size();
     const size_t newSize = transforms.size();
+    resized = newSize != oldSize;
 
     // Resize instance list
     for (size_t i = newSize; i < oldSize; ++i) {
@@ -216,6 +218,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
   // based on it (e.g. check whether an attribute is actually needed)
   bool rebuild = false;
   Populate(sceneDelegate, *dirtyBits, rebuild);
+  ApplyDisplayColor(resized);
 
   if (_geom->is_modified() || rebuild) {
     _geom->tag_update(lock.scene, rebuild);
@@ -242,8 +245,16 @@ void HdCyclesGeometry<Base, CyclesBase>::SyncAovPrimvars(const HdRenderIndex &re
 
   PopulatePrimvars(sceneIndex->GetPrim(Base::GetId()));
 
+  Scene *const scene = (Scene *)_geom->get_owner();
+  if (_displayColorChanged) {
+    ApplyDisplayColor(false);
+    for (Object *instance : _instances) {
+      instance->tag_update(scene);
+    }
+  }
+
   if (_geom->is_modified()) {
-    _geom->tag_update((Scene *)_geom->get_owner(), false);
+    _geom->tag_update(scene, false);
   }
 }
 
@@ -255,6 +266,33 @@ bool HdCyclesGeometry<Base, CyclesBase>::NeedsPrimvar(const ustring name,
 
   return (std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
          _geom->need_attribute(scene, name) || (_session && _session->AovsNeedPrimvar(name, std));
+}
+
+template<typename Base, typename CyclesBase>
+float3 HdCyclesGeometry<Base, CyclesBase>::DefaultDisplayColor()
+{
+  return make_float3(0.8f, 0.8f, 0.8f);
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::SetDisplayColor(const float3 &color)
+{
+  if (color != _displayColor) {
+    _displayColor = color;
+    _displayColorChanged = true;
+  }
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::ApplyDisplayColor(const bool force)
+{
+  if (!_displayColorChanged && !force) {
+    return;
+  }
+  for (Object *instance : _instances) {
+    instance->set_color(_displayColor);
+  }
+  _displayColorChanged = false;
 }
 
 /* The light group is a constant string or token primvar, `primvars:cycles:lightgroup`. */
@@ -350,7 +388,7 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
   instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(),
                                     _instances.size() == 1 ? -1.0f : static_cast<float>(index));
 
-  instance->set_color(make_float3(0.8f, 0.8f, 0.8f));
+  instance->set_color(_displayColor);
   instance->set_lightgroup(_lightgroup);
   ApplyObjectSettings(instance);
   instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));

@@ -333,6 +333,8 @@ void HdCyclesMesh::PopulatePrimvars(const HdSceneIndexPrim &prim)
       std::make_pair(HdInterpolationConstant, ATTR_ELEMENT_OBJECT),
   };
 
+  float3 displayColor = DefaultDisplayColor();
+
   for (const auto &interpolation : interpolations) {
     for (const TfToken &primvarName : PrimvarNamesAtInterpolation(primvars, interpolation.first)) {
       // Skip special primvars that are handled separately
@@ -367,7 +369,7 @@ void HdCyclesMesh::PopulatePrimvars(const HdSceneIndexPrim &prim)
       {
         if (value.IsHolding<VtVec3fArray>() && value.GetArraySize() == 1) {
           const GfVec3f color = value.UncheckedGet<VtVec3fArray>()[0];
-          _instances[0]->set_color(make_float3(color[0], color[1], color[2]));
+          displayColor = make_float3(color[0], color[1], color[2]);
         }
       }
 
@@ -395,6 +397,8 @@ void HdCyclesMesh::PopulatePrimvars(const HdSceneIndexPrim &prim)
       }
     }
   }
+
+  SetDisplayColor(displayColor);
 }
 
 void HdCyclesMesh::ComputeDicing(HdSceneDelegate *sceneDelegate,
